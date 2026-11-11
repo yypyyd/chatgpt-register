@@ -84,10 +84,10 @@
       <span>账号类型</span>
       <select id="produce-type" class="px-input">
         <option value="web">网页会话（web）</option>
-        <option value="codex">Codex（含 refresh_token / id_token）</option>
+        <option value="codex">Codex（短期令牌，约10天，无 refresh_token）</option>
       </select>
     </label>
-    <div class="import-sub" style="margin-top:-4px">web：仅网页会话；codex：在网页会话上再做一次 Codex OAuth，产出可用于 codex CLI / CLIProxyAPI 的令牌。</div>
+    <div class="import-sub" style="margin-top:-4px">web：网页会话（Cookie 可续，较持久）。codex：用网页 access_token 作为 codex 凭据（带 model.request 权限，可喂 codex CLI / CLIProxyAPI），约10天过期、无 refresh_token，到期重产；导出选 CPA 格式。</div>
     <label class="produce-field">
       <span>生产数量</span>
       <input id="produce-count" class="px-input" type="number" min="1" value="10">
