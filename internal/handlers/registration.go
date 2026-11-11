@@ -183,7 +183,7 @@ func (h *Handler) Delete(c *gin.Context) {
 }
 
 func (h *Handler) DeleteAll(c *gin.Context) {
-	if h.Producer.Snapshot().Running {
+	if snap := h.Producer.Snapshot(); snap.Running || snap.RunningNum > 0 {
 		c.JSON(http.StatusConflict, gin.H{"error": "生产任务运行中，不能删除全部账户"})
 		return
 	}

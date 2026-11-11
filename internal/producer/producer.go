@@ -96,6 +96,9 @@ type Producer struct {
 	mu     sync.Mutex
 	prog   Progress
 	cancel context.CancelFunc
+	// gen 标识当前这一轮生产。每次 Start 自增；停止后仍在收尾的旧任务用它判断
+	// 自己是否已过期，过期就不再改动新一轮的进度计数/日志（避免"停止后立即重开"时串数）。
+	gen uint64
 
 	claimMu  sync.Mutex      // 串行化任务领取
 	inflight map[string]uint // email -> mailboxID，正在处理中的任务
@@ -123,19 +126,30 @@ func (p *Producer) Start(target int) error {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
-	p.inflight = map[string]uint{}
+	p.gen++
+	gen := p.gen
+	// 不清空 inflight：上一轮若刚被停止、仍有零散任务在后台收尾，要保留它们占用的
+	// 邮箱，新一轮据此去重，不会对同一个邮箱重复发起注册（否则撞验证码/并发写库）。
+	if p.inflight == nil {
+		p.inflight = map[string]uint{}
+	}
 	p.failed = map[string]struct{}{}
 	p.prog = Progress{Running: true, Target: target, Pending: target, Message: "初始化…", UpdatedAt: time.Now()}
-	go p.run(ctx, target)
+	go p.run(ctx, target, gen)
 	return nil
 }
 
-// Stop 请求停止（在跑的账号会跑完，不再开新的）。
+// Stop 请求停止（在跑的账号会跑完，不再开新的）。编排循环会立刻退出并释放"运行中"，
+// 剩下在跑的任务在后台收尾，不再阻塞下一次 Start。
 func (p *Producer) Stop() {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.cancel != nil {
 		p.cancel()
+	}
+	if p.prog.Running {
+		p.prog.Message = "停止中…"
+		p.prog.UpdatedAt = time.Now()
 	}
 }
 
@@ -148,12 +162,16 @@ func (p *Producer) Snapshot() Progress {
 	return cp
 }
 
-func (p *Producer) run(ctx context.Context, target int) {
+func (p *Producer) run(ctx context.Context, target int, gen uint64) {
+	// 安全兜底：正常路径在编排循环退出后立刻置 Running=false（见下方 markRunStopped），
+	// 这里只在异常退出时补一刀，且仅限当前这一轮。
 	defer func() {
 		p.mu.Lock()
-		p.prog.Running = false
-		p.recalcLocked()
-		p.prog.UpdatedAt = time.Now()
+		if p.gen == gen && p.prog.Running {
+			p.prog.Running = false
+			p.recalcLocked()
+			p.prog.UpdatedAt = time.Now()
+		}
 		p.mu.Unlock()
 	}()
 
@@ -234,49 +252,47 @@ productionLoop:
 			defer func() { <-sem }()
 			defer func() {
 				p.releaseInflight(email)
-				p.updateProgress()
+				p.updateProgress(gen)
 			}()
 			// 兜底：注册路径 panic 时归一成一次失败，服务继续存活。
 			defer func() {
 				if r := recover(); r != nil {
-					p.markFailed(email)
+					p.markFailed(gen, email)
 					msg := fmt.Sprintf("注册异常(panic): %v", r)
 					// log 传空，保留 appendLog 实时写入的账号日志
 					p.setRegistrationFailed(email, msg, "")
-					p.logf("✗ %s %s\n%s", mask(email), msg, debug.Stack())
-					p.updateProgress()
+					p.logfGen(gen, "✗ %s %s\n%s", mask(email), msg, debug.Stack())
+					p.updateProgress(gen)
 				}
 			}()
-			p.updateProgress()
+			p.updateProgress(gen)
 
-			if err := p.produceOne(ctx, cfg, mb, email, isMother); err != nil {
+			if err := p.produceOne(ctx, cfg, mb, email, isMother, gen); err != nil {
 				if errors.Is(err, codexreg.ErrAccountTaken) {
 					// 账号停用不再重试，也不计为“失败”（属于跳过换号）
-					p.logf("⚠ %s 停用（%v），不再重试，换下一个地址", mask(email), err)
+					p.logfGen(gen, "⚠ %s 停用（%v），不再重试，换下一个地址", mask(email), err)
 				} else if errors.Is(err, codexreg.ErrTermsRejected) {
 					// Terms of Use 拒绝为终态，不再重试也不计为“失败”，换下一个地址
-					p.logf("⛔ %s Terms of Use 拒绝，标记为不可注册，换下一个地址", mask(email))
+					p.logfGen(gen, "⛔ %s Terms of Use 拒绝，标记为不可注册，换下一个地址", mask(email))
 				} else {
 					// 记为失败态；若后续重试成功会被markSuccess 清除
-					p.markFailed(email)
-					p.logf("✗ %s 注册失败：%v", mask(email), err)
+					p.markFailed(gen, email)
+					p.logfGen(gen, "✗ %s 注册失败：%v", mask(email), err)
 				}
 			} else {
-				p.markSuccess(email)
-				p.incRegistered()
-				p.logf("✓ %s 注册成功", mask(email))
+				p.markSuccess(gen, email)
+				p.incRegistered(gen)
+				p.logfGen(gen, "✓ %s 注册成功", mask(email))
 			}
-			p.updateProgress()
+			p.updateProgress(gen)
 		}(mb, email, isMother)
 	}
 
+	// 编排循环已退出：立刻释放"运行中"，让用户可以马上重新开始；仍在跑的任务在
+	// 后台跑完收尾，其结果按 gen 归属，不会写进下一轮的进度。
+	p.markRunStopped(gen, ctx.Err() != nil)
 	wg.Wait()
-	produced := p.producedThisRun()
-	if ctx.Err() != nil {
-		p.setMessage(fmt.Sprintf("已停止，本次成功 %d 个", produced))
-	} else {
-		p.setMessage(fmt.Sprintf("已完成，本次成功 %d 个", produced))
-	}
+	p.finishRun(gen, ctx.Err() != nil)
 }
 
 // nextJob 领取下一个要注册的账号：先在所有邮箱补齐母号，再开裂变子号。
@@ -340,7 +356,7 @@ func (p *Producer) nextJob(cfg Config) (models.Mailbox, string, bool, bool, bool
 }
 
 // produceOne 完整生产一个账号：注册 ChatGPT → 保存账号凭据 → 入库。
-func (p *Producer) produceOne(ctx context.Context, cfg Config, mb models.Mailbox, email string, isMother bool) error {
+func (p *Producer) produceOne(ctx context.Context, cfg Config, mb models.Mailbox, email string, isMother bool, gen uint64) error {
 	password := codexreg.GenPassword(16)
 	note := ""
 	if !isMother {
@@ -412,7 +428,7 @@ func (p *Producer) produceOne(ctx context.Context, cfg Config, mb models.Mailbox
 			Log: func(f string, a ...any) {
 				msg := fmt.Sprintf(f, a...)
 				appendLog(msg)
-				p.logf("%s", "  "+mask(email)+" "+msg)
+				p.logfGen(gen, "%s", "  "+mask(email)+" "+msg)
 			},
 			FetchCode: func(ctx context.Context, after time.Time) (string, error) {
 				if after.After(since) {
@@ -877,33 +893,87 @@ func (p *Producer) logf(format string, a ...any) {
 	p.mu.Unlock()
 }
 
-func (p *Producer) incRegistered() {
+func (p *Producer) incRegistered(gen uint64) {
 	p.mu.Lock()
-	p.prog.Registered++
-	p.recalcLocked()
+	if p.gen == gen {
+		p.prog.Registered++
+		p.recalcLocked()
+	}
 	p.mu.Unlock()
 }
 
 // kFailed 把邮箱标记为失败态，失败数=仍处于失败态的邮箱数。
-func (p *Producer) markFailed(email string) {
+func (p *Producer) markFailed(gen uint64, email string) {
 	p.mu.Lock()
-	p.failed[email] = struct{}{}
-	p.prog.Failed = len(p.failed)
+	if p.gen == gen {
+		p.failed[email] = struct{}{}
+		p.prog.Failed = len(p.failed)
+	}
 	p.mu.Unlock()
 }
 
 // kSuccess 邮箱最终注册成功，从失败态移除（重试成功不再计入失败）。
-func (p *Producer) markSuccess(email string) {
+func (p *Producer) markSuccess(gen uint64, email string) {
 	p.mu.Lock()
-	delete(p.failed, email)
-	p.prog.Failed = len(p.failed)
+	if p.gen == gen {
+		delete(p.failed, email)
+		p.prog.Failed = len(p.failed)
+	}
 	p.mu.Unlock()
 }
 
-func (p *Producer) updateProgress() {
+func (p *Producer) updateProgress(gen uint64) {
 	p.mu.Lock()
-	p.recalcLocked()
+	if p.gen == gen {
+		p.recalcLocked()
+	}
 	p.mu.Unlock()
+}
+
+// logfGen 与 logf 相同，但只在仍是当前这一轮时写入 UI 日志；用于可能在停止后才
+// 收尾的在跑任务，避免旧一轮的日志串进新一轮的进度面板。
+func (p *Producer) logfGen(gen uint64, format string, a ...any) {
+	line := time.Now().Format("2006-01-02 15:04:05") + " " + fmt.Sprintf(format, a...)
+	p.mu.Lock()
+	if p.gen == gen {
+		p.prog.Logs = append(p.prog.Logs, line)
+		if len(p.prog.Logs) > maxLogLines {
+			p.prog.Logs = p.prog.Logs[len(p.prog.Logs)-maxLogLines:]
+		}
+		p.prog.UpdatedAt = time.Now()
+	}
+	p.mu.Unlock()
+}
+
+// markRunStopped 在编排循环退出后立刻把本轮标记为"未运行"，让用户可以马上重开；
+// 若还有在跑任务在后台收尾，给出相应提示。仅作用于当前这一轮。
+func (p *Producer) markRunStopped(gen uint64, stopped bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.gen != gen {
+		return
+	}
+	p.prog.Running = false
+	p.recalcLocked()
+	if stopped && p.prog.RunningNum > 0 {
+		p.prog.Message = "停止中，等待在跑任务收尾…"
+	}
+	p.prog.UpdatedAt = time.Now()
+}
+
+// finishRun 写本轮收尾消息，仅作用于当前这一轮（旧轮收尾不覆盖新轮的进度）。
+func (p *Producer) finishRun(gen uint64, stopped bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.gen != gen {
+		return
+	}
+	if stopped {
+		p.prog.Message = fmt.Sprintf("已停止，本次成功 %d 个", p.prog.Registered)
+	} else {
+		p.prog.Message = fmt.Sprintf("已完成，本次成功 %d 个", p.prog.Registered)
+	}
+	p.prog.UpdatedAt = time.Now()
 }
 
 // recalcLocked 重新计算 待生产/在跑，调用方需持锁。
