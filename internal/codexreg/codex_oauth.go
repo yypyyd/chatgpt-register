@@ -25,8 +25,11 @@ const codexOAuthAttemptTimeout = 90 * time.Second
 // 用已登录的网页会话 Cookie 去 authorize,first-party 应用会直接自动授权返回 code,
 // 再用 PKCE code_verifier 换 access_token + refresh_token + id_token。
 const (
-	codexClientID     = "app_EMoamEEZ73f0CkXaXp7hrann"
-	codexRedirectURI  = "http://localhost:1455/auth/callback"
+	codexClientID    = "app_EMoamEEZ73f0CkXaXp7hrann"
+	codexRedirectURI = "http://localhost:1455/auth/callback"
+	// 实测：OpenAI 对新账号的 Codex CLI 授权一律强制手机验证（add-phone / Phone number
+	// required），无论是否带 offline_access。因此走 OAuth 拿令牌必须接码；接码时用这个带
+	// offline_access 的范围，可一并拿到 refresh_token（长期可用）。
 	codexScope        = "openid profile email offline_access"
 	codexAuthorizeURL = "https://auth.openai.com/oauth/authorize"
 	codexTokenURL     = "https://auth.openai.com/oauth/token"
@@ -408,8 +411,12 @@ func (c *protocolClient) exchangeCodexCode(ctx context.Context, code, verifier s
 	if tok.Error != "" {
 		return nil, fmt.Errorf("Codex token 被拒: %s %s", tok.Error, tok.ErrorDesc)
 	}
-	if strings.TrimSpace(tok.RefreshToken) == "" || strings.TrimSpace(tok.AccessToken) == "" {
-		return nil, fmt.Errorf("Codex token 响应缺少 access_token 或 refresh_token")
+	// 短期模式不带 offline_access，refresh_token 为空是预期内的；只要有 access_token 即算成功。
+	if strings.TrimSpace(tok.AccessToken) == "" {
+		return nil, fmt.Errorf("Codex token 响应缺少 access_token")
+	}
+	if strings.TrimSpace(tok.RefreshToken) == "" {
+		c.in.logf("ℹ️ Codex 令牌无 refresh_token（短期可用，到期需重注册）")
 	}
 
 	out := &codexTokens{

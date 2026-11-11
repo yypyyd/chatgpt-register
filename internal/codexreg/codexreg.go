@@ -90,9 +90,15 @@ func Register(ctx context.Context, in Input) (*Result, error) {
 	}
 	res.AuthJSON["account_type"] = accountType
 	if accountType == "codex" {
-		// codex 号以 Codex OAuth 凭据为准：带 refresh_token/id_token,可被 codex CLI/CLIProxyAPI 使用。
 		res.AuthJSON["session_type"] = "codex_cli"
-		res.AuthJSON["credential_source"] = "oauth"
+		if strings.TrimSpace(br.RefreshToken) != "" {
+			// 接码过墙后的完整 OAuth 凭据：带 refresh_token/id_token，可长期续。
+			res.AuthJSON["credential_source"] = "oauth"
+		} else {
+			// 不接码的短期凭据：用网页会话 access_token，无 refresh_token，到期需重注册。
+			res.AuthJSON["credential_source"] = "web_access_token"
+			res.AuthJSON["long_term"] = false
+		}
 	} else {
 		res.AuthJSON["session_type"] = "chatgpt_web"
 		res.AuthJSON["credential_source"] = "web_session"

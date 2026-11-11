@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -669,21 +670,34 @@ func registerProtocol(ctx context.Context, in Input) (res *protoResult, err erro
 	}
 	in.logf("🍪 协议会话已保存（%d 个 Cookie）", len(res.Cookies))
 
-	// 默认（web 号）：网页注册本身不签发 refresh_token，保留完整网页会话作为可续凭据。
-	// codex 号：在网页会话之上再做一次 Codex CLI 的 OAuth 授权码流程，拿到可用于
-	// codex CLI / CLIProxyAPI 的 refresh_token + id_token + access_token。
+	// web 号：网页注册本身不签发 refresh_token，保留完整网页会话作为可续凭据。
+	//
+	// codex 号：OpenAI 对新账号的 Codex CLI 授权一律强制手机验证（add-phone），
+	// 不接码拿不到 OAuth 令牌。所以：
+	//   - 默认（不接码）：直接用网页会话的 access_token 作为 codex 短期凭据
+	//     （无 refresh_token，到期需重注册；以 codex 格式导出）。
+	//   - 配了 CODEX_OAUTH_ENABLED（将来接入接码过手机墙后）：走完整 Codex OAuth，
+	//     拿到含 refresh_token 的长期令牌。
 	if strings.EqualFold(c.in.AccountType, "codex") {
-		in.logf("🔁 Codex OAuth：在网页会话上换取 Codex 令牌")
-		tok, cerr := c.mintCodexTokens(ctx)
-		if cerr != nil {
-			return nil, fmt.Errorf("Codex 令牌获取失败: %w", cerr)
+		if os.Getenv("CODEX_OAUTH_ENABLED") != "" {
+			in.logf("🔁 Codex OAuth：在网页会话上换取 Codex 令牌")
+			tok, cerr := c.mintCodexTokens(ctx)
+			if cerr != nil {
+				return nil, fmt.Errorf("Codex 令牌获取失败: %w", cerr)
+			}
+			res.RefreshToken = tok.RefreshToken
+			res.IDToken = tok.IDToken
+			if tok.AccessToken != "" {
+				res.AccessToken = tok.AccessToken // 用 Codex 的 AT 覆盖网页 AT（codex 号以 OAuth 凭据为准）
+			}
+			if tok.RefreshToken != "" {
+				in.logf("🔑 Codex 令牌已获取（含 refresh_token + id_token，可长期续）")
+			} else {
+				in.logf("🔑 Codex 令牌已获取（access_token + id_token，短期可用，无 refresh_token）")
+			}
+			return res, nil
 		}
-		res.RefreshToken = tok.RefreshToken
-		res.IDToken = tok.IDToken
-		if tok.AccessToken != "" {
-			res.AccessToken = tok.AccessToken // 用 Codex 的 AT 覆盖网页 AT（codex 号以 OAuth 凭据为准）
-		}
-		in.logf("🔑 Codex 令牌已获取（含 refresh_token / id_token）")
+		in.logf("🔑 Codex（短期）：用网页 access_token 作为 codex 凭据（无 refresh_token，到期需重注册）")
 		return res, nil
 	}
 
