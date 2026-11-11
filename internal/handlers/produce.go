@@ -15,6 +15,7 @@ import (
 	"chatgpt-register/internal/models"
 
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm/clause"
 )
 
 // exportBundle 是导出的顶层结构：一个文件包含多个账号。
@@ -196,15 +197,25 @@ func buildCredentials(authData, email string) map[string]any {
 	}
 }
 
-// Produce 启动一次生产：{ "count": N }。
+// Produce 启动一次生产：{ "count": N, "account_type": "web|codex" }。
 func (h *Handler) Produce(c *gin.Context) {
 	var in struct {
-		Count int `json:"count"`
+		Count       int    `json:"count"`
+		AccountType string `json:"account_type"`
 	}
 	if err := c.ShouldBindJSON(&in); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
+	// 账号类型存成设置,后台补单循环会按它继续生产对应类型。
+	accountType := "web"
+	if strings.EqualFold(strings.TrimSpace(in.AccountType), "codex") {
+		accountType = "codex"
+	}
+	h.DB.Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "key"}},
+		DoUpdates: clause.AssignmentColumns([]string{"value", "updated_at"}),
+	}).Create(&models.Setting{Key: "chatgpt_account_type", Value: accountType})
 	if err := h.Producer.Start(in.Count); err != nil {
 		c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
 		return

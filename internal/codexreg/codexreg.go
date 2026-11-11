@@ -5,6 +5,7 @@ package codexreg
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -18,6 +19,11 @@ type Input struct {
 	FullName string
 	Age      string
 	Proxy    string // 空=直连
+
+	// AccountType 账号类型："web"（默认，只拿网页会话）或 "codex"
+	// （网页会话之上再做一次 Codex CLI 的 OAuth，拿到可用于 codex CLI / CLIProxyAPI 的
+	// refresh_token + id_token）。
+	AccountType string
 
 	// FetchCode 拉取 ChatGPT 发到邮箱的验证码。由 producer 用 mailfetch 实现。
 	// after 非零时只接受该时刻之后收到的邮件，用于重发验证码后避免抓回旧码。
@@ -78,7 +84,19 @@ func Register(ctx context.Context, in Input) (*Result, error) {
 	res.AuthJSON["registered_locale"] = br.Locale
 	res.AuthJSON["registered_languages"] = br.Languages
 	res.AuthJSON["registered_at"] = time.Now().UTC().Format(time.RFC3339)
-	res.AuthJSON["session_type"] = "chatgpt_web"
+	accountType := "web"
+	if strings.EqualFold(in.AccountType, "codex") {
+		accountType = "codex"
+	}
+	res.AuthJSON["account_type"] = accountType
+	if accountType == "codex" {
+		// codex 号以 Codex OAuth 凭据为准：带 refresh_token/id_token,可被 codex CLI/CLIProxyAPI 使用。
+		res.AuthJSON["session_type"] = "codex_cli"
+		res.AuthJSON["credential_source"] = "oauth"
+	} else {
+		res.AuthJSON["session_type"] = "chatgpt_web"
+		res.AuthJSON["credential_source"] = "web_session"
+	}
 	res.AuthJSON["register_engine"] = "protocol"
 	res.AuthJSON["tls_profile"] = protocolTLSProfileName()
 	res.AuthJSON["chrome_major"] = br.ChromeMajor
@@ -87,7 +105,6 @@ func Register(ctx context.Context, in Input) (*Result, error) {
 	res.AuthJSON["cookies"] = br.Cookies
 	res.AuthJSON["refresh_token"] = br.RefreshToken
 	res.AuthJSON["id_token"] = br.IDToken
-	res.AuthJSON["credential_source"] = "web_session"
 	if in.Proxy != "" {
 		res.AuthJSON["proxy"] = in.Proxy
 	}

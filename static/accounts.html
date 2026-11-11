@@ -81,6 +81,14 @@
     <h2>生产账号</h2>
     <div class="import-sub">填写要生产的账号数量，后台会用「母号 + 裂变」自动注册 ChatGPT 账号，不执行 Agent Identity。</div>
     <label class="produce-field">
+      <span>账号类型</span>
+      <select id="produce-type" class="px-input">
+        <option value="web">网页会话（web）</option>
+        <option value="codex">Codex（含 refresh_token / id_token）</option>
+      </select>
+    </label>
+    <div class="import-sub" style="margin-top:-4px">web：仅网页会话；codex：在网页会话上再做一次 Codex OAuth，产出可用于 codex CLI / CLIProxyAPI 的令牌。</div>
+    <label class="produce-field">
       <span>生产数量</span>
       <input id="produce-count" class="px-input" type="number" min="1" value="10">
     </label>
@@ -118,6 +126,6 @@
 
 <div id="toast" class="toast" style="display:none"></div>
 <script src="/static/layout.js?v=11"></script>
-<script src="/static/accounts.js?v=16"></script>
+<script src="/static/accounts.js?v=17"></script>
 </body>
 </html>

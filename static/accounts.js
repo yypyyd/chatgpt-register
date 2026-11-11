@@ -36,7 +36,7 @@ function rowHtml(x) {
   return `
     <tr class="${accSelected.has(x.id) ? 'row-sel' : ''}">
       <td class="col-check"><input type="checkbox" ${accSelected.has(x.id) ? 'checked' : ''} onclick="toggleSelect(${x.id}, this.checked)"></td>
-      <td>${esc(x.email)}</td>
+      <td>${esc(x.email)}${x.account_type === 'codex' ? ' <span class="badge registered" style="font-size:10px">codex</span>' : ''}</td>
       <td>${fmtTime(x.created_at)}</td>
       <td><span class="badge ${esc(x.status)}">${ACC_STATUS[x.status] || esc(x.status)}</span></td>
       <td>${credentialCell(x)}</td>
@@ -74,25 +74,33 @@ async function loadProduce() {
   } catch (e) { /* ignore */ }
 }
 
-function openProduceModal() {
+async function openProduceModal() {
   document.getElementById('produce-count').value = 10;
+  // 预选上次用的账号类型
+  try {
+    const s = await (await api('/api/settings')).json();
+    const t = (s && s.chatgpt_account_type === 'codex') ? 'codex' : 'web';
+    document.getElementById('produce-type').value = t;
+    if (typeof syncSelect === 'function') syncSelect('produce-type');
+  } catch (e) {}
   document.getElementById('produce-modal').style.display = 'flex';
 }
 
 async function startProduce() {
   const count = parseInt(document.getElementById('produce-count').value, 10);
   if (!count || count < 1) return toast('请输入有效数量', true);
+  const accountType = document.getElementById('produce-type').value || 'web';
   const r = await api('/api/produce', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ count }),
+    body: JSON.stringify({ count, account_type: accountType }),
   });
   if (!r.ok) {
     const d = await r.json().catch(() => ({}));
     return toast(d.error || '启动生产失败', true);
   }
   closeModal('produce-modal');
-  toast('已开始生产 ' + count + ' 个账号');
+  toast('已开始生产 ' + count + ' 个账号（' + accountType + '）');
   loadProduce();
   load();
 }

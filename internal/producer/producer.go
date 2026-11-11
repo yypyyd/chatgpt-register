@@ -405,9 +405,10 @@ func (p *Producer) produceOne(ctx context.Context, cfg Config, mb models.Mailbox
 		}
 		since := time.Now().Add(-30 * time.Second)
 		in := codexreg.Input{
-			Email:    email,
-			Password: password,
-			Proxy:    lease.Proxy,
+			Email:       email,
+			Password:    password,
+			Proxy:       lease.Proxy,
+			AccountType: p.accountType(),
 			Log: func(f string, a ...any) {
 				msg := fmt.Sprintf(f, a...)
 				appendLog(msg)
@@ -476,7 +477,8 @@ func (p *Producer) produceOne(ctx context.Context, cfg Config, mb models.Mailbox
 	registered := models.Registration{
 		Email: email, MailboxID: mb.ID, Password: password,
 		Status: "registered", IsMother: isMother, Note: note,
-		AuthData: string(authBytes), AccountID: res.AccountID,
+		AccountType: p.accountType(),
+		AuthData:    string(authBytes), AccountID: res.AccountID,
 		UserID: res.UserID, PlanType: res.PlanType, Log: logBuf.String(),
 		AccountCredentialStatus: "valid", AccessTokenStatus: "valid",
 		TokenLastVerifiedAt: &verifiedAt, RefreshLastSuccessAt: &verifiedAt,
@@ -660,6 +662,14 @@ func (p *Producer) isRegistered(email string) bool {
 }
 
 // fissionCount 该邮箱已注册成功或在跑的裂变子号数量（不含母号）。
+// accountType 读取要生产的账号类型（web / codex），默认 web。
+func (p *Producer) accountType() string {
+	if strings.EqualFold(strings.TrimSpace(p.getSetting("chatgpt_account_type")), "codex") {
+		return "codex"
+	}
+	return "web"
+}
+
 func (p *Producer) fissionCount(mb models.Mailbox) int {
 	var n int64
 	q := p.db.Model(&models.Registration{}).
@@ -809,6 +819,7 @@ func (p *Producer) upsert(reg models.Registration) {
 			updates["account_id"] = reg.AccountID
 			updates["user_id"] = reg.UserID
 			updates["plan_type"] = reg.PlanType
+			updates["account_type"] = reg.AccountType
 			updates["account_credential_status"] = reg.AccountCredentialStatus
 			updates["access_token_status"] = reg.AccessTokenStatus
 			updates["token_issued_at"] = reg.TokenIssuedAt

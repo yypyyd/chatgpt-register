@@ -20,6 +20,9 @@ type Registration struct {
 	Status  string `gorm:"size:32;default:pending" json:"status"`
 	Shipped bool   `gorm:"default:false" json:"shipped"` // 出库状态：true=已出库
 
+	// AccountType 账号类型：web(网页会话,默认) / codex(额外做 Codex CLI OAuth,带 refresh_token+id_token)
+	AccountType string `gorm:"size:16;default:web" json:"account_type"`
+
 	// 生产结果
 	AuthData  string `gorm:"type:text" json:"auth_data,omitempty"` // 完整 auth.json
 	AccountID string `gorm:"size:255" json:"account_id"`

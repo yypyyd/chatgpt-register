@@ -624,8 +624,13 @@ func registerProtocol(ctx context.Context, in Input) (res *protoResult, err erro
 		return nil, fmt.Errorf("未拿到 chatgpt.com 回调地址: %s", truncateForLog(continueURL, 200))
 	}
 	_, _, cbErr := c.followRedirects(ctx, continueURL, "https://auth.openai.com/")
-	if cbErr != nil && isTransientNetErr(cbErr) {
-		in.logf("♻ OAuth 回调连接中断，重试一次")
+	// 代理抖动时回调常见 EOF/超时；这一步是单个 GET,多重试几次扛过瞬断。
+	for attempt := 0; attempt < 4 && cbErr != nil && isTransientNetErr(cbErr); attempt++ {
+		in.logf("♻ OAuth 回调连接中断，重试 (%d/4)", attempt+1)
+		if ctx.Err() != nil {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * time.Second)
 		_, _, cbErr = c.followRedirects(ctx, continueURL, "https://auth.openai.com/")
 	}
 	if cbErr != nil {
@@ -633,6 +638,14 @@ func registerProtocol(ctx context.Context, in Input) (res *protoResult, err erro
 	}
 
 	r, err = c.get(ctx, "https://chatgpt.com/api/auth/session", "https://chatgpt.com/", false)
+	for attempt := 0; attempt < 3 && err != nil && isTransientNetErr(err); attempt++ {
+		in.logf("♻ 读取 session 中断，重试 (%d/3)", attempt+1)
+		if ctx.Err() != nil {
+			break
+		}
+		time.Sleep(time.Duration(attempt+1) * time.Second)
+		r, err = c.get(ctx, "https://chatgpt.com/api/auth/session", "https://chatgpt.com/", false)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("读取 session 失败: %w", err)
 	}
@@ -656,13 +669,24 @@ func registerProtocol(ctx context.Context, in Input) (res *protoResult, err erro
 	}
 	in.logf("🍪 协议会话已保存（%d 个 Cookie）", len(res.Cookies))
 
-	// The ChatGPT web signup flow does not issue a refresh_token. Keep the full
-	// authenticated Web Session as the renewable credential source; export and
-	// live-check will ask /api/auth/session for a candidate AT and then verify
-	// that exact token at the real backend authorization boundary. A rotating
-	// RT is still supported for imported OAuth credentials, but attempting a
-	// second non-interactive Codex login here creates an unrelated Hydra
-	// transaction and is not a reliable or supported signup completion step.
+	// 默认（web 号）：网页注册本身不签发 refresh_token，保留完整网页会话作为可续凭据。
+	// codex 号：在网页会话之上再做一次 Codex CLI 的 OAuth 授权码流程，拿到可用于
+	// codex CLI / CLIProxyAPI 的 refresh_token + id_token + access_token。
+	if strings.EqualFold(c.in.AccountType, "codex") {
+		in.logf("🔁 Codex OAuth：在网页会话上换取 Codex 令牌")
+		tok, cerr := c.mintCodexTokens(ctx)
+		if cerr != nil {
+			return nil, fmt.Errorf("Codex 令牌获取失败: %w", cerr)
+		}
+		res.RefreshToken = tok.RefreshToken
+		res.IDToken = tok.IDToken
+		if tok.AccessToken != "" {
+			res.AccessToken = tok.AccessToken // 用 Codex 的 AT 覆盖网页 AT（codex 号以 OAuth 凭据为准）
+		}
+		in.logf("🔑 Codex 令牌已获取（含 refresh_token / id_token）")
+		return res, nil
+	}
+
 	in.logf("🔐 网页登录会话已保存")
 	return res, nil
 }
