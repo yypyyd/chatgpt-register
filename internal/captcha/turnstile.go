@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
-	"time"
 )
 
 // SolveTurnstile 提交 Cloudflare Turnstile 任务并轮询取回 token。
@@ -42,32 +41,10 @@ func (t *TwoCaptcha) SolveTurnstile(ctx context.Context, sitekey, pageURL, actio
 		}
 		form.Set("proxytype", pt)
 	}
-	id, err := t.post(ctx, twoCaptchaIn, form)
+	id, err := t.submit(ctx, form)
 	if err != nil {
 		return "", err
 	}
 	t.logf("2Captcha 已提交 Turnstile 任务，等待结果")
-
-	deadline := time.Now().Add(solveTimeout)
-	if !sleepCtx(ctx, firstPollWait) {
-		return "", ctx.Err()
-	}
-	for time.Now().Before(deadline) {
-		token, err := t.post(ctx, twoCaptchaRes, url.Values{
-			"key":    {t.Key},
-			"action": {"get"},
-			"id":     {id},
-			"json":   {"1"},
-		})
-		if err == nil {
-			return token, nil
-		}
-		if !strings.Contains(err.Error(), "CAPCHA_NOT_READY") {
-			return "", err
-		}
-		if !sleepCtx(ctx, pollInterval) {
-			return "", ctx.Err()
-		}
-	}
-	return "", fmt.Errorf("2Captcha 打码超时")
+	return t.poll(ctx, id)
 }

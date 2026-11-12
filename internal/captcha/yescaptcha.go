@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -14,12 +16,18 @@ import (
 
 const (
 	yesCaptchaDefaultBase = "https://api.yescaptcha.com"
-	yesCaptchaPollEvery   = 5 * time.Second
 	yesCaptchaTimeout     = 4 * time.Minute
 )
 
+// 轮询间隔。声明成变量只是为了让测试能调小，运行时不会改动。
+var yesCaptchaPollEvery = 5 * time.Second
+
 // YesCaptcha 封装 YesCaptcha 的 createTask/getTaskResult 接口。
-// 相比 2Captcha，它对 Adobe 当前使用的 Arkose game-core 挑战支持更稳定。
+//
+// 关于 Arkose（FunCaptcha）：官方文档（2026-10 版）已把 FunCaptcha token 类型标为
+// “暂时不推荐使用、没有稳定的方案”。Adobe 这边的实测也是如此——它能返回 token，但
+// 提交给建号接口后被判 captcha_required。所以别默认它比 2Captcha 更稳；多家打码并用
+// 时由调用方按 token 实际是否被接受来决定用谁（见 adobeproducer.solverStats）。
 type YesCaptcha struct {
 	Key     string
 	BaseURL string
@@ -122,7 +130,17 @@ func (y *YesCaptcha) createTask(ctx context.Context, task map[string]any) (strin
 		ErrorDescription string `json:"errorDescription"`
 		TaskID           string `json:"taskId"`
 	}
-	if err := y.post(ctx, "/createTask", map[string]any{"clientKey": y.Key, "task": task}, &out); err != nil {
+	// 提交任务遇到网络错误就重发（与 2Captcha 的 submit 同理）。
+	var err error
+	for try := 1; try <= submitTries; try++ {
+		if err = y.post(ctx, "/createTask", map[string]any{"clientKey": y.Key, "task": task}, &out); err == nil || !errors.Is(err, errTransport) {
+			break
+		}
+		if try < submitTries && !sleepCtx(ctx, submitRetryIn) {
+			return "", ctx.Err()
+		}
+	}
+	if err != nil {
 		return "", err
 	}
 	if out.ErrorID != 0 {
@@ -136,6 +154,7 @@ func (y *YesCaptcha) createTask(ctx context.Context, task map[string]any) (strin
 
 func (y *YesCaptcha) wait(ctx context.Context, id string) (string, error) {
 	deadline := time.Now().Add(yesCaptchaTimeout)
+	warned := false
 	for {
 		if ctx.Err() != nil {
 			return "", ctx.Err()
@@ -153,7 +172,18 @@ func (y *YesCaptcha) wait(ctx context.Context, id string) (string, error) {
 			} `json:"solution"`
 		}
 		if err := y.post(ctx, "/getTaskResult", map[string]any{"clientKey": y.Key, "taskId": id}, &out); err != nil {
-			return "", err
+			if !errors.Is(err, errTransport) {
+				return "", err
+			}
+			// 取结果时网络抖动：题目还在打码方那边解着，接着轮询，别把已付费的任务扔掉。
+			if !warned {
+				warned = true
+				y.logf("YesCaptcha 取结果时网络异常，继续等待: %v", err)
+			}
+			if !sleepCtx(ctx, yesCaptchaPollEvery) {
+				return "", ctx.Err()
+			}
+			continue
 		}
 		if out.ErrorID != 0 {
 			return "", fmt.Errorf("YesCaptcha 打码失败: %s %s", out.ErrorCode, out.ErrorDescription)
@@ -182,10 +212,21 @@ func (y *YesCaptcha) post(ctx context.Context, path string, payload any, out any
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := y.client().Do(req)
 	if err != nil {
-		return err
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr // 任务被取消/超时，不是网络抖动
+		}
+		return fmt.Errorf("%w: %v", errTransport, err)
 	}
 	defer resp.Body.Close()
-	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	// 响应没读完、网关 5xx、空响应体：都是这一次 HTTP 没通，不是打码方的业务结论。
+	if rerr != nil || resp.StatusCode >= 500 || len(bytes.TrimSpace(raw)) == 0 {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
+		return fmt.Errorf("%w: HTTP %d", errTransport, resp.StatusCode)
+	}
+	if err := json.Unmarshal(raw, out); err != nil {
 		return fmt.Errorf("解析 YesCaptcha 响应失败: %w", err)
 	}
 	return nil
