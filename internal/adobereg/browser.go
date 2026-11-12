@@ -27,14 +27,20 @@ const (
 	signInURL  = "https://account.adobe.com/"
 	fireflyURL = "https://firefly.adobe.com/generate/images"
 
-	// 与下游 image2api 完全一致的 cookie→token 交换端点/参数：注册末尾用它主动探测
-	// 账号是否被 Adobe ride 身份核验拦住（邮箱未验证 acct_evs），并拿到跳转链接去过验证。
-	adobeTokenURL = "https://adobeid-na1.services.adobe.com/ims/check/v6/token?jslVersion=v2-v0.48.0-1-g1e322cb"
+	// 与下游 image2api 完全一致的 cookie→token 交换参数：注册末尾用它主动探测账号是否被
+	// Adobe ride 身份核验拦住（邮箱未验证 acct_evs），并拿到跳转链接去过验证。
 	adobeClientID = "clio-playground-web"
 	adobeScope    = "AdobeID,firefly_api,openid,pps.read,pps.write,additional_info.projectedProductContext,additional_info.ownerOrg,uds_read,uds_write,ab.manage,read_organizations,additional_info.roles,account_cluster.read,creative_production,profile"
 
 	// stuckReloadAfter 登录页卡住（只转圈、没渲染出创建账号入口）多久后重新加载页面。
 	stuckReloadAfter = 25 * time.Second
+)
+
+// cookie→token 交换的端点（与下游 image2api 一致）和失败后的重试间隔。
+// 声明成变量只是为了让测试能指向本地服务、调小间隔，运行时不会改动。
+var (
+	adobeTokenURL  = "https://adobeid-na1.services.adobe.com/ims/check/v6/token?jslVersion=v2-v0.48.0-1-g1e322cb"
+	rideRetryPause = 2 * time.Second
 )
 
 // launchAdobeBrowser 按注册用的一整套反爬/代理配置启动并连接 Adobe 专用 Chromium。
@@ -122,9 +128,44 @@ func launchAdobeBrowser(in Input) (browser *rod.Browser, bridge *proxyutil.AuthB
 		if bridge != nil {
 			bridge.Close()
 		}
+		// 进程已经起来了但连不上：不回收的话这个 Chrome 会一直留在后台。
+		l.Kill()
+		go l.Cleanup()
 		return nil, nil, nil, fmt.Errorf("连接 Chrome 失败: %w", cerr)
 	}
-	return browser, bridge, l.Cleanup, nil
+	return browser, bridge, func() { cleanupLauncher(l) }, nil
+}
+
+// closeAdobeBrowser 关闭浏览器。必须用独立的限时上下文：收尾时注册任务的 ctx 往往
+// 已经取消（手动停止/超时），沿用它会让关闭指令直接失败、浏览器进程残留。
+func closeAdobeBrowser(browser *rod.Browser) {
+	if browser == nil {
+		return
+	}
+	_ = rod.Try(func() {
+		_ = browser.Context(context.Background()).Timeout(10 * time.Second).Close()
+	})
+}
+
+// cleanupLauncher 等浏览器退出后清理临时用户数据目录。rod 的 Cleanup 会一直阻塞到
+// 浏览器进程退出；浏览器卡死或 CDP 已断时关闭指令不生效，这里超时后强杀，保证
+// 注册任务一定能收尾——否则这个任务会永久占住一个并发槽位。
+func cleanupLauncher(l *launcher.Launcher) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.Cleanup()
+	}()
+	select {
+	case <-done:
+		return
+	case <-time.After(8 * time.Second):
+	}
+	l.Kill()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+	}
 }
 
 func registerBrowser(ctx context.Context, in Input) (res *Result, err error) {
@@ -134,7 +175,7 @@ func registerBrowser(ctx context.Context, in Input) (res *Result, err error) {
 		in.logf("启动可见浏览器，打开 Adobe 注册页")
 	}
 
-	browser, authBridge, cleanup, err := launchAdobeBrowser(in)
+	rootBrowser, authBridge, cleanup, err := launchAdobeBrowser(in)
 	if err != nil {
 		return nil, err
 	}
@@ -144,43 +185,59 @@ func registerBrowser(ctx context.Context, in Input) (res *Result, err error) {
 	}
 	defer func() {
 		// 关浏览器后清理 launcher 临时用户数据目录，避免残留 Profile 堆积
-		_ = rod.Try(browser.MustClose)
+		closeAdobeBrowser(rootBrowser)
 		cleanup()
 	}()
+	// 所有页面操作都挂在 ctx 上：手动停止、代理会话到期或单次注册超时的时候，卡住的
+	// CDP 调用会立刻返回。否则页面一卡死，这个任务就永远挂着并占住一个并发槽位。
+	browser := rootBrowser.Context(ctx)
 
 	var page *rod.Page
+	watch := newSignupWatch(in.Trace)
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("Adobe 注册流程异常: %v", r)
+			err = flowPanicError(ctx, "Adobe 注册流程异常", r)
 		}
-		if err == nil || page == nil || in.SaveShot == nil {
+		if err == nil {
 			return
 		}
-		func() {
-			defer func() {
-				if r2 := recover(); r2 != nil {
-					in.logf("截图失败(panic): %v", r2)
-				}
-			}()
-			data, serr := page.Timeout(15*time.Second).Screenshot(false, nil)
-			if serr != nil || len(data) == 0 {
-				in.logf("截图失败: %v", serr)
+		err = normalizeCtxError(err)
+		// 建号接口已经返回成功：账号确实存在了。无论后面哪一步出错，都不能当成普通的
+		// “注册失败”——那样下次重试只会撞上“账号已存在”，这个邮箱就废了。
+		if watch.created() {
+			// 先试着把浏览器里现成的登录会话抢救出来：已经登录上的话，这就是一次成功的注册。
+			if auth := salvageSession(page, in); auth != nil {
+				in.logf("账号已创建，流程中断（%v），已保存当前登录会话", err)
+				res, err = &Result{AuthJSON: auth}, nil
 				return
 			}
-			in.SaveShot(data)
-			in.logf("已保存失败现场截图")
-		}()
-	}()
-	// 出口 IP 探测仅用于排障，默认跳过以省一次整页加载；需要时置 EgressCheck。
-	if proxyConfigured && in.EgressCheck {
-		checkPage := browser.MustPage("https://api.ipify.org?format=json")
-		checkPage.MustWaitLoad()
-		if body, berr := checkPage.Timeout(15 * time.Second).Element("body"); berr == nil && body != nil {
-			if value, terr := body.Text(); terr == nil {
-				in.logf("Chromium 实际代理出口: %s", trimText(value, 160))
+			if !errors.Is(err, ErrSessionLanding) {
+				err = fmt.Errorf("%w: %v", ErrSessionLanding, err)
 			}
 		}
-		_ = checkPage.Close()
+		if page != nil && in.SaveShot != nil {
+			saveFailureShot(page, in)
+		}
+	}()
+	// 出口 IP 探测仅用于排障，默认跳过以省一次整页加载；需要时置 EgressCheck。
+	// 连探测页都打不开说明这条代理不通：还没碰过 Adobe，换一条代理重来即可，
+	// 不该算作这个邮箱的一次注册失败。
+	if proxyConfigured && in.EgressCheck {
+		if perr := rod.Try(func() {
+			checkPage := browser.Timeout(30 * time.Second).MustPage("https://api.ipify.org?format=json")
+			defer func() { _ = checkPage.Context(ctx).Close() }()
+			checkPage.MustWaitLoad()
+			if body, berr := checkPage.Element("body"); berr == nil && body != nil {
+				if value, terr := body.Text(); terr == nil {
+					in.logf("Chromium 实际代理出口: %s", trimText(value, 160))
+				}
+			}
+		}); perr != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr
+			}
+			return nil, fmt.Errorf("%w: 出口探测失败: %s", ErrProxyUnusable, trimText(perr.Error(), 120))
+		}
 	}
 
 	page = browser.MustPage("")
@@ -203,6 +260,7 @@ func registerBrowser(ctx context.Context, in Input) (res *Result, err error) {
 	})
 	go arkoseRouter.Run()
 	defer func() { _ = arkoseRouter.Stop() }()
+	defer watch.start(page)()
 	_ = (proto.EmulationSetDeviceMetricsOverride{
 		Width:             1280,
 		Height:            900,
@@ -217,72 +275,225 @@ func registerBrowser(ctx context.Context, in Input) (res *Result, err error) {
 				_ = (proto.EmulationSetUserAgentOverride{
 					UserAgent:      ua,
 					AcceptLanguage: "en-US,en;q=0.9",
-					Platform:       "Linux x86_64",
+					// navigator.platform 必须和 UA 里的系统一致。这里曾写死成
+					// "Linux x86_64"，在 Windows 上就成了“UA 说 Windows、platform 说
+					// Linux”的自相矛盾指纹，这类矛盾是人机校验常用的判据。
+					Platform: platformForUA(ua),
 				}).Call(page)
 			}
 		}
 	}
 
-	if err = gotoStable(ctx, page, signInURL, in, 120*time.Second); err != nil {
+	if err = openSignInPage(ctx, page, in); err != nil {
 		return nil, err
 	}
 	in.logf("Adobe 登录页已加载")
 
 	if err = gotoCreateForm(ctx, page, in); err != nil {
-		return nil, err
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		// 反复重载后注册页仍停在加载动画、表单一直没渲染出来：这条出口太慢或被 Adobe
+		// 拦了。此时什么都还没提交，和“代理连不上”一样换一条代理重来即可。
+		return nil, fmt.Errorf("%w: %v", ErrProxyUnusable, err)
 	}
-	if err = fillStep1(ctx, page, in); err != nil {
+	if err = fillStep1(ctx, page, in, watch); err != nil {
 		// 邮箱已有 Adobe 账号时直接返回给 producer，由它标记为“已存在/跳过”，
 		// 后续批量任务也会排除这个邮箱，不再重复注册或尝试登录。
 		return nil, err
 	}
 	// 步骤顺序自适应：姓名/生日步与邮箱验证可能以任意顺序出现。
-	if err = completeSignup(ctx, page, in); err != nil {
-		return nil, err
+	if err = completeSignup(ctx, page, in, watch); err != nil {
+		if !watch.created() {
+			return nil, err
+		}
+		// 建号接口已返回成功，账号已经存在：注册页后续的小插曲（验证码页没过、
+		// 页面没跳走等）不影响账号本身，继续把登录会话保存下来。
+		in.logf("账号已创建，注册页后续流程异常，继续保存登录会话: %v", err)
+		err = nil
 	}
+	return collectSession(ctx, page, in)
+}
 
+// collectSession 在账号建成之后采集登录会话。走到这里账号一定已经存在，所以除了
+// “拿不到任何 Cookie”之外的问题都只记日志：邮箱核验没过只影响下游换 token，
+// 之后可以用「救回」补过；而一旦在这里报注册失败，这个号就丢了。
+func collectSession(ctx context.Context, page *rod.Page, in Input) (*Result, error) {
 	// 新号邮箱可能未验证（Adobe 把邮箱核验延后到换 token 时），下游用
 	// clio-playground-web 换 token 会被 ride_AdobeID_acct_evs 身份核验拦住。建号后
 	// 立刻用浏览器 cookie 探一次交换：命中核验就直接去核验页，省掉先打开 Firefly
 	// 白等一轮就绪超时。探测本身失败（网络等）则回退到采集会话后再探的老路径。
 	in.logf("账号创建完成，检查换 token 状态")
-	probed := false
+	// settled 表示“下游能换到 token”这件事已经落实（本来就能换，或核验已过）。没落实的
+	// 话采集完会话后再试一轮：核验页偶尔加载不出来、读邮箱偶尔超时，第一次没过就放弃
+	// 的话，一个建好的号会被标成失效，只能等人工救回。
+	settled := false
 	if cookie := cookieHeaderFromPage(page); cookie != "" {
 		switch jump, perr := adobeRideJump(ctx, cookie, in.Proxy); {
 		case perr != nil:
 			in.logf("检查换 token 状态失败（稍后重试）: %v", perr)
 		case jump == "":
-			probed = true
+			settled = true
 			in.logf("cookie→token 交换成功，登录会话有效")
 		default:
-			probed = true
 			if verr := rideVerify(ctx, page, in, jump); verr != nil {
-				in.logf("自动通过身份核验失败: %v", verr)
+				in.logf("自动通过身份核验失败（采集会话后再试一次）: %v", verr)
+			} else {
+				settled = true
 			}
 		}
 	}
 
 	in.logf("打开 Firefly 确认会话")
-	if err = gotoStable(ctx, page, fireflyURL, in, 120*time.Second); err != nil {
+	if err := gotoStable(ctx, page, fireflyURL, in, 120*time.Second); err != nil {
 		in.logf("打开 Firefly 时页面跳转异常，继续检测验证页: %v", err)
 	}
-	if err = handleEmailVerification(ctx, page, in); err != nil {
-		return nil, err
+	if err := handleEmailVerification(ctx, page, in); err != nil {
+		in.logf("邮箱验证未完成（账号已建好，登录会话照常保存，可稍后救回）: %v", err)
 	}
 	// 登录 Cookie 的保存不依赖 Firefly 编辑器或 ARP SDK 就绪。
 	auth, cerr := captureAuth(page, in)
 	if cerr != nil {
-		return nil, cerr
+		return nil, fmt.Errorf("%w: %v", ErrSessionLanding, cerr)
+	}
+	if len(cookiesFromAuthMap(auth)) == 0 {
+		return nil, fmt.Errorf("%w: 浏览器里没有任何登录 Cookie", ErrSessionLanding)
 	}
 
-	// 建号后那次探测没跑通时，用采集到的会话再探一次并按需过核验，
-	// 确保导出的号下游可直接用。失败只记日志、保留原会话（账号仍算注册成功）。
-	if !probed {
-		if newAuth, ok := passAdobeRide(ctx, page, in, auth); ok {
-			auth = newAuth
-		}
+	// 建号后那次探测/核验没落实时，用采集到的会话再来一轮并按需过核验，确保导出的号
+	// 下游可直接用。仍然失败只记日志、保留原会话（账号仍算注册成功，之后可救回）。
+	if !settled && ctx.Err() == nil {
+		func() {
+			// 这一轮是锦上添花：中途出任何岔子（包括超时导致的 panic）都不能把上面
+			// 已经采到的会话丢掉。
+			defer func() {
+				if r := recover(); r != nil {
+					in.logf("再次核验时中断，保留已采集的登录会话: %v", r)
+				}
+			}()
+			if newAuth, ok := passAdobeRide(ctx, page, in, auth); ok {
+				auth = newAuth
+			}
+		}()
 	}
 	return &Result{AuthJSON: auth}, nil
+}
+
+// hasIMSSession 会话里是否有 IMS 登录 Cookie（ims_sid）。有它才算真正登录上了，
+// 下游换 token 靠的就是它。
+func hasIMSSession(auth map[string]any) bool {
+	for _, ck := range cookiesFromAuthMap(auth) {
+		if name, _ := ck["name"].(string); name != "ims_sid" {
+			continue
+		}
+		if value, _ := ck["value"].(string); strings.TrimSpace(value) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// salvageSession 在账号已建成、但流程被打断（手动停止、超时、页面异常）时，尽力把浏览器
+// 里现成的登录会话抢救出来。用独立的短超时：这时任务自己的 ctx 多半已经结束了。
+// 只有确实登录上了（有 ims_sid）才返回会话，否则返回 nil。
+func salvageSession(page *rod.Page, in Input) (auth map[string]any) {
+	if page == nil {
+		return nil
+	}
+	defer func() {
+		if recover() != nil {
+			auth = nil
+		}
+	}()
+	detached := page.Context(context.Background()).Timeout(20 * time.Second)
+	got, err := captureAuth(detached, in)
+	if err != nil || !hasIMSSession(got) {
+		return nil
+	}
+	return got
+}
+
+// ErrProxyUnusable 表示这条代理连第一个页面都打不开。此时还没有向 Adobe 提交过
+// 任何东西，上层换一条代理重试即可，不应记作该邮箱的一次注册失败（否则它会白白
+// 进入失败冷却）。
+var ErrProxyUnusable = errors.New("代理不可用（连接不上或超时）")
+
+// openSignInPage 打开 Adobe 登录页。首个导航就报网络层错误说明代理不通，直接返回
+// ErrProxyUnusable 让上层换代理，而不是在一条死代理上干等两分钟。
+func openSignInPage(ctx context.Context, page *rod.Page, in Input) error {
+	navErr := rod.Try(func() { page.Timeout(60 * time.Second).MustNavigate(signInURL) })
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	if navErr != nil && isProxyNetError(navErr) {
+		return fmt.Errorf("%w: %s", ErrProxyUnusable, trimText(navErr.Error(), 120))
+	}
+	return waitStable(ctx, page, signInURL, 120*time.Second)
+}
+
+// isProxyNetError 判断导航错误是否为网络层故障（连不上/超时/隧道失败）。
+// ERR_ABORTED 是跳转过程中正常的“上一次导航被取代”，不算。
+func isProxyNetError(err error) bool {
+	if err == nil {
+		return false
+	}
+	s := err.Error()
+	return strings.Contains(s, "net::ERR_") && !strings.Contains(s, "net::ERR_ABORTED")
+}
+
+// platformForUA 按 UA 里的操作系统给出对应的 navigator.platform。
+func platformForUA(ua string) string {
+	switch {
+	case strings.Contains(ua, "Windows"):
+		return "Win32"
+	case strings.Contains(ua, "Macintosh"):
+		return "MacIntel"
+	default:
+		return "Linux x86_64"
+	}
+}
+
+// flowPanicError 把页面操作里的 panic 归一成错误。ctx 结束后 rod 的 Must* 调用会把
+// 取消错误以 panic 抛出，这里还原成取消/超时本身，而不是显示成“流程异常”。
+func flowPanicError(ctx context.Context, what string, r any) error {
+	if cerr := ctx.Err(); cerr != nil {
+		return cerr
+	}
+	return fmt.Errorf("%s: %v", what, r)
+}
+
+// isCtxError 错误本身是否就是“任务被取消/超时”。
+func isCtxError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// normalizeCtxError 把上下文结束类错误换成用户看得懂的说法：手动停止记为“已取消”，
+// 超时点明是代理会话到期或单次注册超出时限。其它错误原样返回。
+func normalizeCtxError(err error) error {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return fmt.Errorf("注册超时（代理会话到期或单次注册超出时限）: %w", err)
+	case errors.Is(err, context.Canceled):
+		return fmt.Errorf("已取消: %w", err)
+	}
+	return err
+}
+
+// saveFailureShot 保存失败现场截图。用独立的限时上下文：任务 ctx 已取消（手动停止/
+// 超时）时也要能截到图，那恰恰是最需要看现场的时候。
+func saveFailureShot(page *rod.Page, in Input) {
+	defer func() {
+		if r := recover(); r != nil {
+			in.logf("截图失败(panic): %v", r)
+		}
+	}()
+	data, serr := page.Context(context.Background()).Timeout(15*time.Second).Screenshot(false, nil)
+	if serr != nil || len(data) == 0 {
+		in.logf("截图失败: %v", serr)
+		return
+	}
+	in.SaveShot(data)
+	in.logf("已保存失败现场截图")
 }
 
 // cleanUserAgent 与 grokreg 一致：去掉无头 Chrome UA 里的 Headless 标记。
@@ -382,7 +593,7 @@ func RescueRide(ctx context.Context, in Input, cookies []map[string]any) (res *R
 	} else {
 		in.logf("启动可见浏览器，还原会话过身份核验")
 	}
-	browser, bridge, cleanup, err := launchAdobeBrowser(in)
+	rootBrowser, bridge, cleanup, err := launchAdobeBrowser(in)
 	if err != nil {
 		return nil, err
 	}
@@ -391,14 +602,19 @@ func RescueRide(ctx context.Context, in Input, cookies []map[string]any) (res *R
 	}
 	defer func() {
 		// 关浏览器后清理 launcher 临时用户数据目录，避免残留 Profile 堆积
-		_ = rod.Try(browser.MustClose)
+		closeAdobeBrowser(rootBrowser)
 		cleanup()
 	}()
 	defer func() {
 		if r := recover(); r != nil {
-			err = fmt.Errorf("Adobe 救回流程异常: %v", r)
+			err = flowPanicError(ctx, "Adobe 救回流程异常", r)
+		}
+		if err != nil {
+			err = normalizeCtxError(err)
 		}
 	}()
+	// 与注册流程一样把页面操作挂在 ctx 上，停止或超时时不会卡死。
+	browser := rootBrowser.Context(ctx)
 
 	page := browser.MustPage("")
 	_ = (proto.EmulationSetDeviceMetricsOverride{
@@ -498,11 +714,40 @@ func cookieHeaderFromAuth(auth map[string]any) string {
 
 // adobeRideJump 做一次 cookie→token 交换：换到 token 返回空串（登录会话有效）；被 ride
 // 身份核验拦住则返回跳转核验页的 URL；其它错误返回 err（调用方按不阻断处理）。
+//
+// 请求走的是住宅代理，偶尔会 “socks connect … EOF” 或超时。这类网络层错误（以及 429/5xx）
+// 重试几次——只因为一次连接没通，就让「救回」不去做核验、让刚注册的号拿不到结论，太亏。
+// Adobe 明确答复了（换到 token / 要求核验 / 拒绝）就不重试。
 func adobeRideJump(ctx context.Context, cookie, proxy string) (string, error) {
+	const tries = 3
+	start := time.Now()
+	var lastErr error
+	for try := 1; try <= tries; try++ {
+		jump, transient, err := adobeRideJumpOnce(ctx, cookie, proxy)
+		if !transient {
+			return jump, err
+		}
+		lastErr = err
+		// 别拖太久：调用方后面还有别的步骤要做。
+		if try == tries || time.Since(start) > 45*time.Second {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return "", ctx.Err()
+		case <-time.After(rideRetryPause):
+		}
+	}
+	return "", lastErr
+}
+
+// adobeRideJumpOnce 发一次交换请求。transient 表示这次失败只是暂时的（网络没通、被限流、
+// 服务端 5xx），值得重试。
+func adobeRideJumpOnce(ctx context.Context, cookie, proxy string) (jump string, transient bool, err error) {
 	body := "client_id=" + adobeClientID + "&guest_allowed=true&scope=" + url.QueryEscape(adobeScope)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, adobeTokenURL, strings.NewReader(body))
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	req.Header.Set("content-type", "application/x-www-form-urlencoded;charset=UTF-8")
 	req.Header.Set("origin", "https://firefly.adobe.com")
@@ -511,9 +756,11 @@ func adobeRideJump(ctx context.Context, cookie, proxy string) (string, error) {
 	req.Header.Set("user-agent", userAgent)
 	client := httpClientWithProxy(proxy)
 	client.Timeout = 30 * time.Second
+	defer client.CloseIdleConnections()
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", err
+		// 任务自己被取消/超时不算“暂时性”，不重试。
+		return "", ctx.Err() == nil, err
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -524,12 +771,13 @@ func adobeRideJump(ctx context.Context, cookie, proxy string) (string, error) {
 	}
 	_ = json.Unmarshal(raw, &payload)
 	if resp.StatusCode == http.StatusOK && strings.TrimSpace(payload.AccessToken) != "" {
-		return "", nil
+		return "", false, nil
 	}
 	if payload.Jump != "" {
-		return payload.Jump, nil
+		return payload.Jump, false, nil
 	}
-	return "", fmt.Errorf("换 token 失败(%d) %s", resp.StatusCode, payload.Error)
+	transient = resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500
+	return "", transient, fmt.Errorf("换 token 失败(%d) %s", resp.StatusCode, payload.Error)
 }
 
 // gotoStable 导航到目标 URL 并容忍 Adobe 的多级跳转：
@@ -538,6 +786,11 @@ func adobeRideJump(ctx context.Context, cookie, proxy string) (string, error) {
 // adobe 域后返回，避免误判为注册失败。
 func gotoStable(ctx context.Context, page *rod.Page, target string, in Input, timeout time.Duration) error {
 	_ = rod.Try(func() { page.Timeout(timeout).MustNavigate(target) })
+	return waitStable(ctx, page, target, timeout)
+}
+
+// waitStable 等当前导航落定：URL 稳定在 adobe 域后返回。
+func waitStable(ctx context.Context, page *rod.Page, target string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	var last string
 	stable := 0
@@ -594,7 +847,7 @@ func gotoCreateForm(ctx context.Context, page *rod.Page, in Input) error {
 // fillStep1 填写邮箱+密码并提交第一步。整段最多重试 3 次：某次输入/提交
 // 卡住或超时，就重新加载注册页、重新进入创建表单后再来一遍，而不是直接判失败
 // （headed 模式下 React 表单偶发重渲染/节点失效，整体重试比单点重试更稳）。
-func fillStep1(ctx context.Context, page *rod.Page, in Input) error {
+func fillStep1(ctx context.Context, page *rod.Page, in Input, w *signupWatch) error {
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if ctx.Err() != nil {
@@ -627,14 +880,21 @@ func fillStep1(ctx context.Context, page *rod.Page, in Input) error {
 		leftStep1 := func() bool {
 			return hasSel(page, `input[name="firstname"]`) ||
 				onEmailVerify(page, pageURL(page)) ||
-				!hasSel(page, `input[name="password"]`)
+				selGone(page, `input[name="password"]`)
 		}
-		if err := submitAndAdvance(ctx, page, in, leftStep1, 60*time.Second); err != nil {
-			if onAccountExists(page) {
+		if err := submitAndAdvance(ctx, page, in, w, leftStep1, 60*time.Second); err != nil {
+			if isCtxError(err) {
+				return err
+			}
+			if ctx.Err() != nil {
+				// ctx 已结束但错误本身带着更具体的原因（如打码一直没解出）：保留它，不再重试。
+				return fmt.Errorf("提交第一步失败: %w", err)
+			}
+			if errors.Is(err, ErrAccountExists) || onAccountExists(page) {
 				return ErrAccountExists
 			}
 			lastErr = fmt.Errorf("提交第一步失败: %w", err)
-			if errors.Is(err, errCaptchaPuzzle) {
+			if errors.Is(err, errCaptchaPuzzle) || errors.Is(err, errArkosePuzzle) || errors.Is(err, errArkoseUnsolved) {
 				break // 图形验证是 IP 级风控，重新加载注册页也过不去
 			}
 			continue
@@ -650,8 +910,11 @@ func fillStep1(ctx context.Context, page *rod.Page, in Input) error {
 // 超时按“阶段”计算：每完成邮箱验证或创建账号提交，就重置 3 分钟窗口。
 // Arkose 打码可能耗时数分钟，不能用进入函数时的固定截止时间把提交后的
 // 结果检查窗口挤掉；判定超时前也会再查一次页面，避免刚好跳转完成被误判。
-func completeSignup(ctx context.Context, page *rod.Page, in Input) error {
+func completeSignup(ctx context.Context, page *rod.Page, in Input, w *signupWatch) error {
 	const stepTimeout = 180 * time.Second
+	// 建号成功后页面要经过 IMS 多级跳转才离开注册页。等这么久还没跳走就不再等：
+	// 账号已经在了，后面会主动打开 Firefly 把会话落地。
+	const settleAfterCreate = 45 * time.Second
 	deadline := time.Now().Add(stepTimeout)
 	extend := func() { deadline = time.Now().Add(stepTimeout) }
 	for {
@@ -659,8 +922,11 @@ func completeSignup(ctx context.Context, page *rod.Page, in Input) error {
 			return ctx.Err()
 		}
 		u := pageURL(page)
-		if isSignupErrorURL(u) {
-			return fmt.Errorf("注册落到错误页: %s", trimText(u, 200))
+		created := w.created()
+		// 建号接口已返回成功时不再看 URL 里的 error 字样：账号已经存在，这时判
+		// “落到错误页”只会把一个建好的号丢掉。
+		if !created && isSignupErrorURL(u) {
+			return signupErrorPage(u, w)
 		}
 		if isSignupDoneURL(u) {
 			in.logf("注册表单已完成")
@@ -673,12 +939,17 @@ func completeSignup(ctx context.Context, page *rod.Page, in Input) error {
 			extend()
 			continue
 		}
-		if hasSel(page, `input[name="firstname"]`) {
-			if err := fillStep2(ctx, page, in); err != nil {
+		// 账号已建好就不要再填一遍资料重复提交了（只会得到“账号已存在”）。
+		if !created && hasSel(page, `input[name="firstname"]`) {
+			if err := fillStep2(ctx, page, in, w); err != nil {
 				return err
 			}
 			extend()
 			continue
+		}
+		if created && w.createdFor() > settleAfterCreate {
+			in.logf("账号已创建，注册页没有自动跳转，直接进入会话采集")
+			return nil
 		}
 		if time.Now().After(deadline) {
 			// 页面可能刚好在超时边界跳转完成，失败前再确认一次。
@@ -687,10 +958,54 @@ func completeSignup(ctx context.Context, page *rod.Page, in Input) error {
 				in.logf("注册表单已完成")
 				return nil
 			}
-			return fmt.Errorf("完成注册步骤超时（可能遇到额外校验，当前页面: %s）", trimText(u, 200))
+			return fmt.Errorf("完成注册步骤超时（可能遇到额外校验，当前页面: %s）", urlRoute(u))
 		}
 		time.Sleep(300 * time.Millisecond)
 	}
+}
+
+// signupErrorPage 生成“落到错误页”的错误，并带上建号接口的真实返回——同样是错误页，
+// “接口拒绝建号”和“人机校验没跑完、建号请求根本没发出去”是两回事，处理办法也不同。
+func signupErrorPage(u string, w *signupWatch) error {
+	status, code := w.lastCreate()
+	captcha := strings.Contains(strings.ToLower(code), "captcha")
+	switch {
+	case status == 0 && !w.observed():
+		// 网络监听没有看到任何请求，无从判断原因，不乱下结论。
+		return fmt.Errorf("注册落到错误页: %s", urlRoute(u))
+	case status == 0:
+		return fmt.Errorf("注册落到错误页：未收到建号接口返回（人机校验可能没完成，多为代理过慢或出口被风控）: %s", urlRoute(u))
+	case captcha && w.injectedTokens() == 0:
+		// 我们一枚 token 都没提交过，建号接口却一直回 captcha_required：是页面自己的人机
+		// 校验没拿到结果。实测是这条出口加载不动 Arkose（脚本从开页起就卡着，会话请求
+		// 一次都没发出去），页面等了二十来秒后在没有校验结果的情况下硬提交、被拒，连试
+		// 几次就跳到 “Something went wrong”。账号没建成、也没碰打码——换一条代理重来
+		// 即可，不该记成这个邮箱的一次注册失败。
+		sessions, _ := w.arkoseSession()
+		return fmt.Errorf("%w: 这条出口上 Adobe 的人机校验没能跑完（Arkose 会话 %d 次，建号接口返回 %d %s）",
+			ErrProxyUnusable, sessions, status, code)
+	case captcha:
+		// 提交过打码 token，但页面在人机验证上反复不过后放弃了。
+		return fmt.Errorf("注册落到错误页：图形验证未通过（建号接口返回 %d %s）: %s", status, code, urlRoute(u))
+	case code != "":
+		return fmt.Errorf("注册落到错误页：建号接口返回 %d %s: %s", status, code, urlRoute(u))
+	default:
+		return fmt.Errorf("注册落到错误页：建号接口返回 %d: %s", status, urlRoute(u))
+	}
+}
+
+// urlRoute 取 URL 里真正有信息量的部分：主机 + 路径 + SPA 路由(#hash)。Adobe 注册页
+// 的查询串是上千字符的回调参数，原样截断 200 字符根本看不到落在哪个页面。
+func urlRoute(raw string) string {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return trimText(raw, 160)
+	}
+	route := u.Host + u.Path
+	if u.Fragment != "" {
+		route += "#" + trimText(u.Fragment, 80)
+	}
+	return route
 }
 
 // isSignupErrorURL 判断是否落到了 Adobe 的错误页。
@@ -714,7 +1029,7 @@ func isSignupDoneURL(u string) bool {
 	return true
 }
 
-func fillStep2(ctx context.Context, page *rod.Page, in Input) error {
+func fillStep2(ctx context.Context, page *rod.Page, in Input, w *signupWatch) error {
 	if err := fillInput(ctx, page, `input[name="firstname"]`, in.FirstName, 60*time.Second); err != nil {
 		return fmt.Errorf("输入名字失败: %w", err)
 	}
@@ -748,12 +1063,19 @@ func fillStep2(ctx context.Context, page *rod.Page, in Input) error {
 
 	// 提交后等待离开姓名步（姓名框消失）或出现邮箱验证。
 	leftStep2 := func() bool {
-		return !hasSel(page, `input[name="firstname"]`) || onEmailVerify(page, pageURL(page))
+		return selGone(page, `input[name="firstname"]`) || onEmailVerify(page, pageURL(page))
 	}
-	if err := submitAndAdvance(ctx, page, in, leftStep2, 60*time.Second); err != nil {
+	if err := submitAndAdvance(ctx, page, in, w, leftStep2, 60*time.Second); err != nil {
+		if isCtxError(err) || errors.Is(err, ErrAccountExists) || errors.Is(err, ErrProxyUnusable) {
+			return err
+		}
 		return fmt.Errorf("提交创建账号失败: %w", err)
 	}
-	in.logf("已提交创建账号")
+	if w.created() {
+		in.logf("已提交创建账号（建号接口已返回成功）")
+	} else {
+		in.logf("已提交创建账号")
+	}
 	return nil
 }
 
@@ -769,9 +1091,14 @@ var errArkosePuzzle = errors.New("触发 Adobe Arkose 图形验证，请在系�
 // token 被拒）。与 errArkosePuzzle（压根没配打码）区分，免得已启用打码还提示去「启用打码」。
 var errArkoseUnsolved = errors.New("Adobe Arkose 打码未通过：已尝试但未解出（UNSOLVABLE/超时），可重试；频繁如此多为打码服务对该 Arkose 解出率偏低")
 
-// errArkoseTokenRejected 表示打码服务返回了 token，但页面没有接受（Arkose 仍存在）。
-// 这类情况应切换到备用打码服务重试，而不是用同一家继续解。
-var errArkoseTokenRejected = errors.New("Arkose token 未被页面接受")
+// errArkoseTokenRejected 表示打码服务返回了 token，但 Adobe 没有接受：页面忽略了它，
+// 或者服务端校验不通过又重新出题。这类情况应切换到备用打码服务重试，而不是用同一家
+// 继续解。
+var errArkoseTokenRejected = errors.New("Arkose token 未被 Adobe 接受")
+
+// errVerifyStalled 表示提交之后页面一直在转圈、迟迟没有结论：人机校验既没出题也没
+// 放行，建号请求也没返回。多见于代理太慢，Arkose 的脚本或题目资源加载不出来。
+var errVerifyStalled = errors.New("提交后 Adobe 长时间没有结果，处理超时（人机校验既没出题也没放行，多为代理过慢，可重试）")
 
 // ErrAccountExists 表示 Adobe 明确提示该邮箱已有账号。此时继续重试注册页
 // 没有意义，应改用库存密码登录复用这个账号。
@@ -782,9 +1109,18 @@ func onCaptchaPuzzle(page *rod.Page) bool {
 	return hasSel(page, `iframe[src*="hcaptcha.com"]`)
 }
 
-// onArkosePuzzle 检测 Adobe 当前使用的 Arkose FunCaptcha（arks-client/adobe 或
-// arkoselabs 的 enforcement iframe，新版还会同时渲染 arkose-<id>-wrapper）。
-func onArkosePuzzle(page *rod.Page) bool {
+// arkoseActive 检测 Arkose 是否在页面上运行（arks-client/adobe 或 arkoselabs 的
+// enforcement iframe，新版还会同时渲染 arkose-<id>-wrapper）。
+//
+// 注意它只说明“校验在跑”，不等于“出了谜题”。实测（2026-11）不出题的情况有两种：
+//
+//   - Arkose 会话带 sup=1（免题）：连 iframe 都不出现，页面立刻提交建号；
+//   - 会话不带 sup=1：enforcement iframe 会全屏显示十秒左右，但里面不加载谜题，随后
+//     自行完成、页面照常提交建号并成功。
+//
+// 第二种最容易误判——iframe 明明显示出来了，却不需要也没法打码。要不要解题只看
+// arkoseGameURL（谜题 iframe 是否真的出现）。
+func arkoseActive(page *rod.Page) bool {
 	return hasSel(page, `iframe[src*="arkoselabs"],iframe[src*="arks-client"],div[class*="arkose-"]`)
 }
 
@@ -862,9 +1198,12 @@ func arkoseInfo(page *rod.Page) (*arkoseChallenge, error) {
 	return &arkoseChallenge{Src: raw.Src, PublicKey: raw.PK, SessionID: raw.SID, MessageID: mid, Surl: raw.Surl, Blob: raw.Blob}, nil
 }
 
-// arkoseGameURL 从 CDP 的 frame tree 里找内层 game-core 谜题 iframe。
+// arkoseGameURL 从 CDP 的 frame tree 里找内层 game-core 谜题 iframe。它存在才说明
+// Arkose 真的出了题、需要打码；免题放行时永远不会有这个 iframe。
 func arkoseGameURL(page *rod.Page) string {
-	res, err := proto.PageGetFrameTree{}.Call(page)
+	p, cancel := withTimeout(page, 8*time.Second)
+	defer cancel()
+	res, err := proto.PageGetFrameTree{}.Call(p)
 	if err != nil || res == nil || res.FrameTree == nil {
 		return ""
 	}
@@ -886,48 +1225,109 @@ func arkoseGameURL(page *rod.Page) string {
 	return walk(res.FrameTree)
 }
 
-// solveArkose 用 2Captcha 解 Arkose，并把 token 以 Arkose iframe 完成事件的
-// 形式回送给页面。父页面监听 message 事件，并校验 event.source / id，所以这里
-// 用 MessageEvent 构造一个 source 指向该 iframe 的事件，而不是直接改隐藏域。
-func solveArkose(ctx context.Context, page *rod.Page, in Input, challenge *arkoseChallenge) error {
+// solveArkose 用打码服务解一道已经出现的 Arkose 谜题（challenge.GameURL 必须已取到），
+// 并把 token 以 Arkose iframe 完成事件的形式回送给页面。父页面监听 message 事件，并
+// 校验 event.source / id，所以这里用 MessageEvent 构造事件，而不是直接改隐藏域。
+//
+// 只有确实出了题才会走到这里。旧版在这里干等谜题 iframe、等不到就报“打码未通过”，
+// 把免题放行（账号正在被创建）的情况一律判成了失败。
+func solveArkose(ctx context.Context, page *rod.Page, in Input, w *signupWatch, challenge *arkoseChallenge, advanced func() bool) error {
 	ua := userAgent
 	if v, err := page.Timeout(5 * time.Second).Eval(`navigator.userAgent`); err == nil && strings.TrimSpace(v.Value.Str()) != "" {
 		ua = v.Value.Str()
 	}
-	// game-core 谜题 iframe 通常比 enforcement iframe 晚几百毫秒出现。
-	for i := 0; i < 40 && challenge.GameURL == ""; i++ {
-		challenge.GameURL = arkoseGameURL(page)
-		if challenge.GameURL != "" {
-			break
-		}
-		time.Sleep(500 * time.Millisecond)
-	}
-	if challenge.GameURL == "" {
-		return fmt.Errorf("未找到 Arkose game-core 谜题 iframe")
-	}
-	solveURL := challenge.GameURL
 	if strings.TrimSpace(challenge.Blob) == "" {
 		in.logf("检测到 Adobe Arkose 图形验证（未捕获到 blob，解出率会明显下降）")
 	} else {
 		in.logf("检测到 Adobe Arkose 图形验证")
 	}
-	token, err := in.Captcha.SolveFunCaptcha(ctx, challenge.PublicKey, solveURL, challenge.Surl, challenge.Blob, ua)
+	seenCreates := w.createCount()
+	token, err := in.Captcha.SolveFunCaptcha(ctx, challenge.PublicKey, challenge.GameURL, challenge.Surl, challenge.Blob, ua)
 	if err != nil {
 		return fmt.Errorf("Arkose 打码失败: %w", err)
 	}
 	if strings.TrimSpace(token) == "" {
 		return fmt.Errorf("Arkose 打码返回空 token")
 	}
+	// 解题要几十秒到几分钟，这期间页面可能已经自己往前走了。
+	if w.created() || advanced() {
+		return nil
+	}
 	if err := injectArkoseToken(page, challenge, token); err != nil {
 		return err
 	}
+	w.noteTokenInjected()
 	in.logf("Arkose 打码成功")
-	// 页面收到完成事件后才会发 create-account 请求。等 Arkose 消失；若仍在，
-	// 说明 token 被页面/服务端拒绝，交给调用方切换备用打码服务。
-	if !waitCleared(ctx, page, 10*time.Second, func() bool { return !onArkosePuzzle(page) }) {
-		return errArkoseTokenRejected
+	accepted, err := awaitArkoseVerdict(ctx, page, w, advanced, challenge.GameURL, seenCreates)
+	if accepted {
+		// 告诉打码方这枚 token 管用（多家打码时用来判断该优先用哪一家）。
+		if fb, ok := in.Captcha.(SolverFeedback); ok {
+			fb.TokenAccepted()
+		}
 	}
-	return nil
+	return err
+}
+
+// awaitArkoseVerdict 注入 token 后等 Adobe 给结论。页面会把 token 交给建号接口，由
+// 服务端向 Arkose 校验：
+//
+//   - 建号接口返回成功 / 页面推进        → 通过
+//   - 建号接口返回错误（要求重新验证）     → token 被服务端拒绝
+//   - 页面换了一道新题，或原题迟迟不消失   → token 没被接受
+//
+// 旧逻辑只看“谜题有没有消失”。可服务端拒绝时谜题同样会先消失、十几秒后再重弹，于是
+// 被判成“通过”，下一轮继续用同一家打码服务——主打码的 token 一直被拒也永远切不到
+// 备用，白白多烧一轮时间和额度。
+//
+// accepted 只在确认 token 被接受时为 true，供调用方反馈给打码服务。
+func awaitArkoseVerdict(ctx context.Context, page *rod.Page, w *signupWatch, advanced func() bool, solvedGame string, seenCreates int) (accepted bool, err error) {
+	const (
+		verdictWait = 60 * time.Second
+		stillThere  = 12 * time.Second
+	)
+	start := time.Now()
+	for time.Since(start) < verdictWait {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		if w.created() {
+			return true, nil
+		}
+		if advanced() {
+			// 表单消失不等于 token 被接受：Adobe 跳到错误页时表单同样会消失。能看到接口
+			// 返回时只认建号接口的成功；看不到（监听没生效）才退回按页面变化判断。
+			return !w.observed(), nil
+		}
+		if w.createCount() > seenCreates {
+			status, code := waitCreateError(ctx, w)
+			if code == "account_exists" {
+				return false, ErrAccountExists
+			}
+			return false, fmt.Errorf("%w（建号接口返回 %d %s）", errArkoseTokenRejected, status, code)
+		}
+		switch game := arkoseGameURL(page); {
+		case game != "" && game != solvedGame:
+			return false, fmt.Errorf("%w（页面换了一道新题）", errArkoseTokenRejected)
+		case game != "" && time.Since(start) > stillThere:
+			return false, fmt.Errorf("%w（原题没有消失）", errArkoseTokenRejected)
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	// 一分钟内没有明确结论：交回外层循环继续观察，不在这里下判断。
+	return false, nil
+}
+
+// waitCreateError 读取最近一次建号返回的状态码和错误码。错误码要再读一次响应体，
+// 是异步拿到的，这里稍等一下。
+func waitCreateError(ctx context.Context, w *signupWatch) (status int, code string) {
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		status, code = w.lastCreate()
+		if code != "" || status < 400 || time.Now().After(deadline) || ctx.Err() != nil {
+			return status, code
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 func injectArkoseToken(page *rod.Page, challenge *arkoseChallenge, token string) error {
@@ -1035,35 +1435,76 @@ func injectHCaptchaToken(page *rod.Page, token string) error {
 	return err
 }
 
-// submitAndAdvance 点击当前表单主 CTA（Continue / Create account）并确认页面
-// 真正进入下一步；Adobe 的提交按钮在表单校验通过前为 disabled，且偶尔首次
-// 点击不生效，因此等按钮可点后点击，未推进则重试。
-func submitAndAdvance(ctx context.Context, page *rod.Page, in Input, advanced func() bool, timeout time.Duration) error {
-	deadline := time.Now().Add(timeout)
-	solves := 0
-	arkoseSolves := 0
-	for time.Now().Before(deadline) {
-		if ctx.Err() != nil {
-			return ctx.Err()
+const (
+	// reclickEvery 页面毫无动静时隔多久补点一次提交按钮（首次点击偶尔不生效）。
+	reclickEvery = 8 * time.Second
+	// arkoseQuiet Arkose 最后一次网络活动之后多久内仍视为“校验还在进行”。
+	arkoseQuiet = 15 * time.Second
+	// verifyLimit 人机校验“既不出题也不放行”最多等多久。慢代理下 Arkose 光是加载
+	// 就可能要一分钟，这里放宽到 150 秒；再久就按超时处理。
+	verifyLimit = 150 * time.Second
+)
+
+// submitAndAdvance 点击当前表单主按钮（Continue / Create account），并等到页面真正
+// 进入下一步。判定以接口返回为准、页面元素为辅：
+//
+//   - 建号接口返回成功：账号已建好，直接算完成，不再等页面跳转。
+//   - Arkose 出了谜题（出现 game-core iframe）：调打码服务解题。
+//   - Arkose 在跑但没出题、或建号请求在途：这是免题放行或题目还在加载，只能等。
+//     旧版在这里等 20 秒见不到谜题就判“打码未通过”，而账号往往正在被创建。
+//   - 页面空闲且按钮可点：补点一次（Adobe 的按钮偶尔首次点击不生效）。
+func submitAndAdvance(ctx context.Context, page *rod.Page, in Input, w *signupWatch, advanced func() bool, timeout time.Duration) error {
+	// idleDeadline 只约束“页面毫无动静”的时长；校验在跑、请求在途、正在打码都会顺延。
+	idleDeadline := time.Now().Add(timeout)
+	touch := func() { idleDeadline = time.Now().Add(timeout) }
+	var (
+		solves, arkoseSolves int
+		createFailures       int
+		lastClick            time.Time
+		verifyingSince       time.Time
+		announced            bool
+		lastTrace            string
+		lastCreateLog        string
+		seenCreates          = w.createCount()
+	)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
 		}
-		if advanced() {
+		if w.created() || advanced() {
 			return nil
 		}
-		if onArkosePuzzle(page) || onCaptchaPuzzle(page) {
-			// 已经出现验证，别再点提交，直接进入下面的打码分支。
-		} else {
-			clickPrimary(page)
+		traceSignupState(page, in, w, &lastTrace)
+
+		// 页面已经跳到错误路由（Something went wrong）：直接收场。此刻表单还没卸载、
+		// “Create account” 按钮看起来又能点了——继续往下走会对着错误页再点一次提交。
+		if u := pageURL(page); isSignupErrorURL(u) {
+			return signupErrorPage(u, w)
 		}
-		// 细粒度轮询：页面通常 1~2 秒内推进，1 秒一探会白等大半秒。
-		for i := 0; i < 24; i++ {
-			if advanced() {
-				return nil
+
+		// 建号接口返回了非成功结果（成功的情况上面已经返回了）。
+		if n := w.createCount(); n > seenCreates {
+			seenCreates = n
+			status, code := waitCreateError(ctx, w)
+			// 页面被拒后会连着重提好几次，同样的返回只记一行。
+			if line := fmt.Sprintf("建号接口返回 %d %s", status, code); line != lastCreateLog {
+				lastCreateLog = line
+				in.logf("%s", line)
 			}
-			if onArkosePuzzle(page) || onCaptchaPuzzle(page) {
-				break
+			switch {
+			case code == "account_exists":
+				return ErrAccountExists
+			case strings.Contains(strings.ToLower(code), "captcha"):
+				// 要求（重新）过人机验证，页面会自己再弹，回到循环里处理。
+			default:
+				if createFailures++; createFailures >= 2 {
+					return fmt.Errorf("Adobe 拒绝创建账号（建号接口返回 %d %s）", status, code)
+				}
 			}
-			time.Sleep(250 * time.Millisecond)
+			verifyingSince, announced = time.Time{}, false
+			touch()
 		}
+
 		if onCaptchaPuzzle(page) {
 			if in.Captcha == nil || solves >= maxCaptchaSolves {
 				return errCaptchaPuzzle
@@ -1073,10 +1514,22 @@ func submitAndAdvance(ctx context.Context, page *rod.Page, in Input, advanced fu
 				in.logf("打码失败: %v", err)
 				return errCaptchaPuzzle
 			}
-			deadline = time.Now().Add(timeout) // 打码耗时不算进提交超时
+			lastClick = time.Time{} // 回填 token 后需要再点一次提交
+			touch()                 // 打码耗时不算进提交超时
 			continue
 		}
-		if onArkosePuzzle(page) {
+
+		gameURL := arkoseGameURL(page)
+		// 页面是否还在处理我们的提交：
+		//   - 提交按钮在转圈（页面自己给出的最直接信号，实测整个人机校验期间都如此）；
+		//   - Arkose 在页面上运行，或建号请求已发出未返回；
+		//   - 点提交之后才触发的 Arkose 网络活动。注册页一打开就会预加载 Arkose 脚本，
+		//     那和提交无关，算进来的话这里会一直等、永远不去点提交。
+		verifying := gameURL == "" && (submitPending(page) || arkoseActive(page) || w.createInFlight() ||
+			(!lastClick.IsZero() && w.arkoseBusySince(lastClick, arkoseQuiet)))
+		switch {
+		case gameURL != "":
+			// 真的出题了：打码。
 			if in.Captcha == nil {
 				return errArkosePuzzle
 			}
@@ -1087,41 +1540,182 @@ func submitAndAdvance(ctx context.Context, page *rod.Page, in Input, advanced fu
 			challenge, err := arkoseInfo(page)
 			if err != nil {
 				in.logf("读取 Arkose 参数失败: %v", err)
-				return errArkosePuzzle
-			}
-			if err := solveArkose(ctx, page, in, challenge); err != nil {
-				in.logf("%v", err)
-				if errors.Is(err, errArkoseTokenRejected) {
-					if p, ok := in.Captcha.(interface{ PreferSecondary() }); ok {
-						p.PreferSecondary()
-						in.logf("token 被页面拒绝，已切换备用打码服务重试")
-						deadline = time.Now().Add(timeout)
-						continue
-					}
-				}
 				return errArkoseUnsolved
 			}
-			deadline = time.Now().Add(timeout)
+			challenge.GameURL = gameURL
+			switch err = solveArkose(ctx, page, in, w, challenge, advanced); {
+			case err == nil:
+			case errors.Is(err, ErrAccountExists):
+				return err
+			case errors.Is(err, errArkoseTokenRejected):
+				in.logf("%v", err)
+				// 配了多家打码时换另一家再试；只有真的换了才提示。
+				if fb, ok := in.Captcha.(SolverFeedback); ok && fb.TokenRejected() {
+					in.logf("这家打码服务的 token 未通过，后续改用备用打码服务")
+				}
+			default:
+				in.logf("%v", err)
+				switch cerr := ctx.Err(); {
+				case cerr == nil:
+					return errArkoseUnsolved
+				case errors.Is(cerr, context.DeadlineExceeded):
+					// 时间全耗在这道题上直到超时：如实报“打码没解出”，而不是笼统的
+					// “注册超时”——该换打码商/换 IP，而不是去查网络。
+					return fmt.Errorf("%w（一直没解出，直到单次注册超时）", errArkoseUnsolved)
+				default:
+					return cerr // 手动停止
+				}
+			}
+			seenCreates = w.createCount()
+			verifyingSince, announced = time.Time{}, false
+			touch()
+
+		case verifying:
+			// 校验在跑或建号请求已发出，但没有谜题可解：等结果。
+			if verifyingSince.IsZero() {
+				verifyingSince = time.Now()
+			}
+			if !announced && time.Since(verifyingSince) > 4*time.Second {
+				// 只有确实看到 Arkose 在跑才说是人机校验，否则只是页面请求还没返回。
+				if arkoseActive(page) || (!lastClick.IsZero() && w.arkoseBusySince(lastClick, time.Minute)) {
+					announced = true
+					in.logf("Adobe 正在后台做人机校验（暂未出题），等待结果")
+				} else if time.Since(verifyingSince) > 12*time.Second {
+					announced = true
+					in.logf("提交后页面仍在处理，等待 Adobe 返回")
+				}
+			}
+			if time.Since(verifyingSince) > verifyLimit {
+				return errVerifyStalled
+			}
+			touch()
+
+		default:
+			if time.Now().After(idleDeadline) {
+				if w.created() || advanced() {
+					return nil
+				}
+				return fmt.Errorf("提交后页面未进入下一步")
+			}
+			if time.Since(lastClick) >= reclickEvery {
+				clickPrimary(page)
+				lastClick = time.Now()
+			}
 		}
+		time.Sleep(250 * time.Millisecond)
 	}
-	if advanced() {
-		return nil
-	}
-	return fmt.Errorf("提交后页面未进入下一步")
 }
 
-// clickPrimary 点击表单主按钮：优先可点的 type=submit，否则按文本兜底。
+// clickPrimary 点击表单主按钮：优先可点的 type=submit，否则按按钮文字兜底。
+//
+// 不等待按钮变成可点：暂时点不了（表单校验没过/请求在途）就直接返回 false，由调用方
+// 下一轮再试。旧版会在这里阻塞 10 秒，这期间对页面状态一无所知。
 func clickPrimary(page *rod.Page) bool {
-	el, err := page.Timeout(10 * time.Second).Element(`button[type="submit"]:not([disabled])`)
-	if err == nil && el != nil {
-		if verr := el.WaitVisible(); verr == nil {
+	p, cancel := withTimeout(page, 8*time.Second)
+	defer cancel()
+	// 提交后按钮进入处理中状态时只会带 aria-disabled="true"（不带 disabled 属性），
+	// 两种都要排除，否则会对着一个正在转圈的按钮反复点击。
+	if els, err := p.Elements(`button[type="submit"]:not([disabled]):not([aria-disabled="true"])`); err == nil {
+		for _, el := range els {
+			// 页面可能同时渲染多份表单（一份隐藏），只点可见的那个。
+			if visible, verr := el.Visible(); verr != nil || !visible {
+				continue
+			}
 			if mouseClickElement(el) {
 				return true
 			}
 			return el.Click(proto.InputMouseButtonLeft, 1) == nil
 		}
 	}
-	return clickByText(page, `button`, `continue`) || clickByText(page, `button`, `create account`)
+	return clickButtonExact(page, "continue", "create account")
+}
+
+// submitPending 提交按钮是否处于“处理中”：aria-disabled="true" 且里面在转圈。
+// 只是置灰但不转圈的按钮（表单校验没过）不算，那种情况页面并没有在处理什么。
+func submitPending(page *rod.Page) bool {
+	p, cancel := withTimeout(page, 6*time.Second)
+	defer cancel()
+	res, err := p.Eval(`() => {
+		const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+		return [...document.querySelectorAll('button[type="submit"]')].some(b =>
+			visible(b) && b.getAttribute('aria-disabled') === 'true' &&
+			!!b.querySelector('[role="progressbar"],[class*="oader"],[class*="rogress"]'));
+	}`)
+	if err != nil {
+		return false
+	}
+	return res.Value.Bool()
+}
+
+// clickButtonExact 点击文字与给定文案完全一致（忽略大小写与首尾空白）的可见按钮。
+// 必须精确匹配：注册页上还有 “Continue with Google” 这类第三方登录按钮，按“包含
+// continue”去点会误点到它们，把页面带去 Google 登录。
+func clickButtonExact(page *rod.Page, texts ...string) bool {
+	p, cancel := withTimeout(page, 8*time.Second)
+	defer cancel()
+	ok, err := p.Eval(`(wanted) => {
+		const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
+		const el = [...document.querySelectorAll('button')].find(e =>
+			visible(e) && !e.disabled && e.getAttribute('aria-disabled') !== 'true' &&
+			wanted.includes((e.textContent || '').trim().toLowerCase()));
+		if (!el) return false;
+		el.click();
+		return true;
+	}`, texts)
+	if err != nil {
+		return false
+	}
+	return ok.Value.Bool()
+}
+
+// signupStateJS 采集注册页当前状态的快照（跟踪输出用）。
+const signupStateJS = `() => {
+	const vis = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+	const short = (s, n) => (s || '').toString().replace(/\s+/g, ' ').trim().slice(0, n);
+	const frames = [...document.querySelectorAll('iframe')].map(f => {
+		let where = '';
+		try { const u = new URL(f.src); where = u.host + u.pathname.slice(0, 44); } catch (_) { where = short(f.src, 44); }
+		return where + (vis(f) ? '[显]' : '[隐]') + f.offsetWidth + 'x' + f.offsetHeight;
+	});
+	const ark = [...document.querySelectorAll('[class*="arkose"],[id*="arkose"]')].map(e =>
+		e.tagName.toLowerCase() + '.' + short(e.className, 48) + (vis(e) ? '[显]' : '[隐]'));
+	const btns = [...document.querySelectorAll('button[type="submit"]')].filter(vis).map(b =>
+		'"' + short(b.textContent, 24) + '"' + (b.disabled ? ' disabled' : '') +
+		(b.getAttribute('aria-disabled') ? ' aria-disabled=' + b.getAttribute('aria-disabled') : '') +
+		(b.querySelector('[role="progressbar"],[class*="oader"],[class*="rogress"]') ? ' 转圈' : ''));
+	return JSON.stringify({
+		route: location.host + short(location.hash, 60),
+		firstname: !!document.querySelector('input[name="firstname"]'),
+		frames, ark, btns,
+		text: short(document.body ? document.body.innerText : '', 150),
+	});
+}`
+
+// traceSignupState 把页面与网络的当前状态写到跟踪输出（仅诊断时启用，生产环境为空
+// 操作）。只在状态变化时输出一行，便于对着时间线看 Adobe 每一步到底做了什么。
+func traceSignupState(page *rod.Page, in Input, w *signupWatch, last *string) {
+	if in.Trace == nil {
+		return
+	}
+	p, cancel := withTimeout(page, 6*time.Second)
+	res, err := p.Eval(signupStateJS)
+	cancel()
+	snap := ""
+	if err != nil {
+		snap = "页面状态读取失败: " + trimText(err.Error(), 80)
+	} else {
+		snap = res.Value.Str()
+	}
+	if game := arkoseGameURL(page); game != "" {
+		snap += " game=" + trimText(game, 110)
+	}
+	sessions, suppressed := w.arkoseSession()
+	snap += fmt.Sprintf(" | arkose会话=%d 免题=%t 活动中=%t 建号在途=%t 建号返回=%d",
+		sessions, suppressed, w.arkoseBusy(arkoseQuiet), w.createInFlight(), w.createCount())
+	if snap != *last {
+		*last = snap
+		in.tracef("dom  %s", snap)
+	}
 }
 
 // handleEmailVerification 处理 Adobe「验证您的身份」邮箱验证码页面（自动取码填入）。
@@ -1305,16 +1899,20 @@ func captureAuth(page *rod.Page, in Input) (map[string]any, error) {
 		})
 	}
 
-	storageRaw := page.MustEval(`() => {
+	// 登录靠的是上面的 Cookie；storage 只是附带信息。页面正在跳转时这次读取可能失败，
+	// 失败就留空，不能因为它把已经拿到的 Cookie 一起丢掉（以前这里用 MustEval，一 panic
+	// 整次注册就判失败了）。
+	storage := map[string]any{}
+	if res, serr := page.Timeout(10 * time.Second).Eval(`() => {
 		const read = (storage) => { try { return Object.fromEntries(Object.entries(storage)); } catch (_) { return {}; } };
 		return JSON.stringify({
 			localStorage: read(window.localStorage),
 			sessionStorage: read(window.sessionStorage),
 			location: location.href
 		});
-	}`).String()
-	var storage map[string]any
-	_ = json.Unmarshal([]byte(storageRaw), &storage)
+	}`); serr == nil {
+		_ = json.Unmarshal([]byte(res.Value.Str()), &storage)
+	}
 
 	return map[string]any{
 		"auth_mode":   "adobe_browser_session",
@@ -1331,8 +1929,18 @@ func captureAuth(page *rod.Page, in Input) (map[string]any, error) {
 
 /* ===== 通用小工具 ===== */
 
+// withTimeout 返回一个带独立超时的页面副本和对应的取消函数。轮询里高频调用的查询
+// 都走它：页面卡在导航中时 CDP 调用可能迟迟不返回，没有超时的话整个注册任务会一直
+// 挂在那一次调用上。用完立刻 cancel，不像 page.Timeout 那样把定时器留到自然到期。
+func withTimeout(page *rod.Page, d time.Duration) (*rod.Page, context.CancelFunc) {
+	ctx, cancel := context.WithTimeout(page.GetContext(), d)
+	return page.Context(ctx), cancel
+}
+
 func pageURL(page *rod.Page) string {
-	info, err := page.Info()
+	p, cancel := withTimeout(page, 8*time.Second)
+	defer cancel()
+	info, err := p.Info()
 	if err != nil || info == nil {
 		return ""
 	}
@@ -1348,11 +1956,23 @@ func onEmailVerify(page *rod.Page, u string) bool {
 }
 
 func hasSel(page *rod.Page, selector string) bool {
-	has, _, err := page.Has(selector)
+	p, cancel := withTimeout(page, 8*time.Second)
+	defer cancel()
+	has, _, err := p.Has(selector)
 	if err != nil {
 		return false
 	}
 	return has
+}
+
+// selGone 只有明确查到“选择器已不在页面上”才返回 true。查询失败（页面跳转中、超时）
+// 一律算“不确定”——用 !hasSel 判断的话，一次 CDP 抖动就会被当成“表单已提交、页面
+// 已推进”。
+func selGone(page *rod.Page, selector string) bool {
+	p, cancel := withTimeout(page, 8*time.Second)
+	defer cancel()
+	has, _, err := p.Has(selector)
+	return err == nil && !has
 }
 
 // fillInput 往输入框写入文本：优先逐字符人工输入（有真实按键节奏，降低被
@@ -1472,7 +2092,9 @@ func waitCleared(ctx context.Context, page *rod.Page, timeout time.Duration, cle
 
 // clickByText 点击选择器命中的、可见且文本匹配（大小写不敏感）的第一个元素。
 func clickByText(page *rod.Page, selector, lowerText string) bool {
-	ok, err := page.Eval(`(selector, needle) => {
+	p, cancel := withTimeout(page, 8*time.Second)
+	defer cancel()
+	ok, err := p.Eval(`(selector, needle) => {
 		const visible = el => !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length);
 		const el = [...document.querySelectorAll(selector)].find(e =>
 			visible(e) && (e.textContent || '').trim().toLowerCase().includes(needle));

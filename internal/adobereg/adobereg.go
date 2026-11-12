@@ -35,12 +35,27 @@ type Input struct {
 
 	// Captcha 可选：注册中弹出 hCaptcha 图形验证时用它打码。为空则弹验证码直接判失败。
 	Captcha CaptchaSolver
+
+	// Trace 可选：排障用的详细跟踪输出（接口返回、页面状态变化）。生产环境留空，
+	// 不会写进账号日志；联网诊断时接到标准输出，用来核对 Adobe 页面的真实行为。
+	Trace func(format string, a ...any)
 }
 
 // CaptchaSolver 解 hCaptcha / Arkose FunCaptcha 并返回 token（由打码服务实现，如 2Captcha）。
 type CaptchaSolver interface {
 	SolveHCaptcha(ctx context.Context, sitekey, pageURL, rqdata, userAgent string) (string, error)
 	SolveFunCaptcha(ctx context.Context, publicKey, pageURL, surl, blob, userAgent string) (string, error)
+}
+
+// SolverFeedback 是 CaptchaSolver 可以选择实现的反馈接口：注册流程把每枚 Arkose token
+// 在 Adobe 那边的实际下场告诉打码方。打码服务“返回了 token”不代表 Adobe 认它——建号
+// 接口会向 Arkose 复核，不通过就回 captcha_required。多家打码并用时靠这个反馈决定
+// 后面用谁。
+type SolverFeedback interface {
+	// TokenRejected 刚才那枚 token 被 Adobe 拒绝了。返回 true 表示后续会换一家打码服务。
+	TokenRejected() bool
+	// TokenAccepted 刚才那枚 token 被 Adobe 接受了（账号已建成）。
+	TokenAccepted()
 }
 
 type Result struct {
@@ -50,6 +65,12 @@ type Result struct {
 func (in Input) logf(format string, a ...any) {
 	if in.Log != nil {
 		in.Log(format, a...)
+	}
+}
+
+func (in Input) tracef(format string, a ...any) {
+	if in.Trace != nil {
+		in.Trace(format, a...)
 	}
 }
 

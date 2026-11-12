@@ -31,6 +31,14 @@ const (
 	// defaultRetryCooldownMin 注册失败后重试同一邮箱前的等待分钟数，避免连续重试
 	// 撞风控。可在系统设置 retry_cooldown_min 覆盖，0 = 不冷却。
 	defaultRetryCooldownMin = 30
+
+	// attemptTimeout 单次注册（一条代理、一个浏览器）的墙钟上限。正常成功 1~6 分钟，
+	// 要过多轮 Arkose 打码时可到 10 分钟；再久基本就是卡住了。到点后浏览器会被关掉、
+	// 任务收尾，不会一直挂着占住并发槽位。
+	attemptTimeout = 12 * time.Minute
+
+	// maxProxyAttempts 代理连第一个页面都打不开时，最多换几条代理（含第一条）。
+	maxProxyAttempts = 3
 )
 
 var digitCodeRe = regexp.MustCompile(`\b(\d{6})\b`)
@@ -48,6 +56,16 @@ type Producer struct {
 	topUpCancel context.CancelFunc
 	runTarget   int    // 本次生产的目标数量
 	runTracked  []uint // 本次生产建过的任务 id
+
+	// Trace 可选：排障用的详细跟踪输出（接口返回、页面状态变化），不写入账号日志。
+	// 生产环境留空；联网诊断时在启动任务前设置。
+	Trace func(id uint, format string, a ...any)
+
+	// arkoseStats 跨注册记录主打码服务的 Arkose token 被 Adobe 接受/拒绝的情况。
+	arkoseStats solverStats
+
+	// logMu 串行化账号日志的追加，见 appendLog。
+	logMu sync.Mutex
 }
 
 func New(db *gorm.DB, mail *mailfetch.Client, managers ...*proxypool.Manager) *Producer {
@@ -484,67 +502,19 @@ func (p *Producer) run(id uint) {
 	defer p.ReleaseSlot()
 
 	p.appendLog(id, "开始 Adobe 邮箱注册")
-	lease, proxyErr := p.AcquireProxy(ctx)
-	proxyCtx, cancelProxy := lease.Context(ctx)
-	defer cancelProxy()
-	// Arkose 打码（YesCaptcha FunCaptcha）必须带代理；复用浏览器那条 sticky
-	// 代理会和浏览器连接互相抢，实测会 ERROR_PROXY_READ_TIMEOUT。这里单独取
-	// 一条代理给打码服务，浏览器与打码各走各的出口。
-	captchaProxy := lease.Proxy
-	if cl, cerr := p.AcquireProxy(ctx); cerr == nil && strings.TrimSpace(cl.Proxy) != "" {
-		captchaProxy = cl.Proxy
-	}
-	since := time.Now().Add(-30 * time.Second)
-
-	in := adobereg.Input{
-		Email:    reg.Email,
-		Password: reg.Password,
-		Proxy:    lease.Proxy,
-		// 引擎可切换：adobe_engine=browser 走真实 Chromium（Adobe 风控对纯协议
-		// 普遍下发 Arkose、且协议拿到的是解不开的加密 blob，故默认协议不可用时切这里）。
-		Engine:   p.Setting("adobe_engine"),
-		Headless: p.SettingOn("adobe_headless"),
-		// 出口 IP 探测默认关闭以提速；需排障时置 adobe_egress_check=1。
-		EgressCheck: p.SettingOn("adobe_egress_check"),
-		Captcha:     p.captchaSolver(id, captchaProxy),
-		Log: func(f string, a ...any) {
-			p.appendLog(id, fmt.Sprintf(f, a...))
-		},
-		WaitCode: func(ctx context.Context) (string, error) {
-			if reg.MailboxID != 0 {
-				return p.fetchCode(ctx, id, reg.MailboxID, since)
-			}
-			return p.waitManualCode(ctx, id)
-		},
-		// 过 ride 身份核验前重置验证码基线，避免误取注册阶段旧码。
-		ResetCodeBaseline: func() {
-			// 只认核验页打开这一刻之后到达的邮件，避免把注册阶段的旧码当核验码。
-			since = time.Now().Truncate(time.Second)
-		},
-		SaveShot: func(png []byte) {
-			p.db.Model(&models.AdobeRegistration{}).Where("id = ?", id).Update("shot", png)
-		},
-	}
-
-	var res *adobereg.Result
-	err := proxyErr
-	savedCookies := cookiesFromAuthData(reg.AuthData)
-	if err == nil && reg.ARPFailed && len(savedCookies) > 0 {
-		// 历史记录已经建号，验证原 Cookie；需要邮箱核验时才恢复浏览器。
-		p.appendLog(id, "恢复已保存的 Cookie 会话（不会重复建号或采集 ARP）")
-		var saved map[string]any
-		if uerr := json.Unmarshal([]byte(reg.AuthData), &saved); uerr == nil {
-			fresh, aerr := adobereg.RestoreSession(proxyCtx, in, saved)
-			if aerr != nil {
-				err = aerr
-			} else {
-				res = &adobereg.Result{AuthJSON: fresh}
-			}
-		} else {
-			err = fmt.Errorf("读取保存的会话失败: %w", uerr)
+	var (
+		res   *adobereg.Result
+		err   error
+		proxy string
+	)
+	for attempt := 1; ; attempt++ {
+		res, proxy, err = p.registerOnce(ctx, id, reg)
+		if err == nil || !errors.Is(err, adobereg.ErrProxyUnusable) || ctx.Err() != nil || attempt >= maxProxyAttempts {
+			break
 		}
-	} else if err == nil {
-		res, err = adobereg.Register(proxyCtx, in)
+		// 这条代理连第一个页面都打不开，Adobe 那边还什么都没提交：换一条代理重来，
+		// 不把它记成这个邮箱的一次注册失败（否则它会白白进入失败冷却）。
+		p.appendLog(id, fmt.Sprintf("%v；换一条代理重试（%d/%d）", err, attempt, maxProxyAttempts-1))
 	}
 	if err != nil {
 		if errors.Is(err, adobereg.ErrAccountExists) {
@@ -583,7 +553,7 @@ func (p *Producer) run(id uint) {
 		return
 	}
 
-	res.AuthJSON["proxy"] = lease.Proxy
+	res.AuthJSON["proxy"] = proxy
 	authBytes, _ := json.MarshalIndent(res.AuthJSON, "", "  ")
 	p.appendLog(id, "Adobe 注册成功（已保存登录 Cookie，生图会话由下游维护）")
 	p.db.Model(&models.AdobeRegistration{}).Where("id = ?", id).Updates(map[string]any{
@@ -595,7 +565,78 @@ func (p *Producer) run(id uint) {
 
 	// 注册成功后立即用与下游一致的 cookie→token 交换自检：若被 Adobe 卡在
 	// ride 身份核验（换不到 token），账号下游不可用，自动标记为失效（不删号）。
-	p.selfCheckAdobeAlive(proxyCtx, id, string(authBytes), lease.Proxy)
+	p.selfCheckAdobeAlive(ctx, id, string(authBytes), proxy)
+}
+
+// registerOnce 用一条新代理完整跑一遍注册（历史 arp_failed 记录则是恢复会话），
+// 返回结果与所用的代理。
+func (p *Producer) registerOnce(ctx context.Context, id uint, reg models.AdobeRegistration) (*adobereg.Result, string, error) {
+	lease, err := p.AcquireProxy(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	proxyCtx, cancelProxy := lease.Context(ctx)
+	defer cancelProxy()
+	runCtx, cancelRun := context.WithTimeout(proxyCtx, attemptTimeout)
+	defer cancelRun()
+
+	// Arkose 打码（YesCaptcha FunCaptcha）必须带代理；复用浏览器那条 sticky
+	// 代理会和浏览器连接互相抢，实测会 ERROR_PROXY_READ_TIMEOUT。这里单独取
+	// 一条代理给打码服务，浏览器与打码各走各的出口。
+	captchaProxy := lease.Proxy
+	if cl, cerr := p.AcquireProxy(ctx); cerr == nil && strings.TrimSpace(cl.Proxy) != "" {
+		captchaProxy = cl.Proxy
+	}
+	since := time.Now().Add(-30 * time.Second)
+
+	in := adobereg.Input{
+		Email:    reg.Email,
+		Password: reg.Password,
+		Proxy:    lease.Proxy,
+		// 引擎可切换：adobe_engine=browser 走真实 Chromium（Adobe 风控对纯协议
+		// 普遍下发 Arkose、且协议拿到的是解不开的加密 blob，故默认协议不可用时切这里）。
+		Engine:   p.Setting("adobe_engine"),
+		Headless: p.SettingOn("adobe_headless"),
+		// 出口 IP 探测默认关闭以提速；需排障时置 adobe_egress_check=1。
+		EgressCheck: p.SettingOn("adobe_egress_check"),
+		Captcha:     p.captchaSolver(id, captchaProxy),
+		Log: func(f string, a ...any) {
+			p.appendLog(id, fmt.Sprintf(f, a...))
+		},
+		WaitCode: func(ctx context.Context) (string, error) {
+			if reg.MailboxID != 0 {
+				return p.fetchCode(ctx, id, reg.MailboxID, since)
+			}
+			return p.waitManualCode(ctx, id)
+		},
+		// 过 ride 身份核验前重置验证码基线，避免误取注册阶段旧码。
+		ResetCodeBaseline: func() {
+			// 只认核验页打开这一刻之后到达的邮件，避免把注册阶段的旧码当核验码。
+			since = time.Now().Truncate(time.Second)
+		},
+		SaveShot: func(png []byte) {
+			p.db.Model(&models.AdobeRegistration{}).Where("id = ?", id).Update("shot", png)
+		},
+	}
+	if p.Trace != nil {
+		in.Trace = func(f string, a ...any) { p.Trace(id, f, a...) }
+	}
+
+	if savedCookies := cookiesFromAuthData(reg.AuthData); reg.ARPFailed && len(savedCookies) > 0 {
+		// 历史记录已经建号，验证原 Cookie；需要邮箱核验时才恢复浏览器。
+		p.appendLog(id, "恢复已保存的 Cookie 会话（不会重复建号或采集 ARP）")
+		var saved map[string]any
+		if uerr := json.Unmarshal([]byte(reg.AuthData), &saved); uerr != nil {
+			return nil, lease.Proxy, fmt.Errorf("读取保存的会话失败: %w", uerr)
+		}
+		fresh, aerr := adobereg.RestoreSession(runCtx, in, saved)
+		if aerr != nil {
+			return nil, lease.Proxy, aerr
+		}
+		return &adobereg.Result{AuthJSON: fresh}, lease.Proxy, nil
+	}
+	res, err := adobereg.Register(runCtx, in)
+	return res, lease.Proxy, err
 }
 
 // Rescue 对一个已注册但被 ride 卡住的号，异步还原会话并自动过掉身份核验。
@@ -672,8 +713,11 @@ func (p *Producer) runRescue(id uint) {
 		p.appendLog(id, "救回失败："+err.Error())
 		return
 	}
-	proxyCtx, cancelProxy := lease.Context(ctx)
+	leaseCtx, cancelProxy := lease.Context(ctx)
 	defer cancelProxy()
+	// 与注册一样设墙钟上限，页面卡死时任务也能收尾、释放并发槽位。
+	proxyCtx, cancelRun := context.WithTimeout(leaseCtx, attemptTimeout)
+	defer cancelRun()
 	since := time.Now().Add(-15 * time.Second)
 	in := adobereg.Input{
 		Email:       reg.Email,
@@ -739,10 +783,17 @@ func (p *Producer) selfCheckAdobeAlive(ctx context.Context, id uint, authData, p
 	if len(cookies) == 0 {
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 80*time.Second)
 	defer cancel()
-	result := livecheck.CheckAdobe(ctx, []livecheck.AdobeItem{{ID: id, Cookies: cookies, Proxy: proxy}}, nil)
-	alive := result[id]
+	items := []livecheck.AdobeItem{{ID: id, Cookies: cookies, Proxy: proxy}}
+	alive := livecheck.CheckAdobe(ctx, items, nil)[id]
+	// “未知”只说明这一次请求没成（网络抖动/限流），不是账号的结论。新号刚注册完就留个
+	// “未知”，还得人工再点一次测活；隔几秒重试一次，仍然未知再如实记录。
+	if (alive == "" || alive == livecheck.StatusUnknown) && prodcore.Sleep(ctx, 5*time.Second) {
+		if again := livecheck.CheckAdobe(ctx, items, nil)[id]; again != "" {
+			alive = again
+		}
+	}
 	if alive == "" {
 		alive = livecheck.StatusUnknown
 	}
@@ -841,6 +892,11 @@ func looksLikeAdobe(m mailfetch.Message) bool {
 }
 
 func (p *Producer) appendLog(id uint, line string) {
+	// 追加日志是“先读出来、拼上一行、再写回去”。取验证码的协程和主流程会同时写同一个
+	// 账号的日志，不加锁的话两边读到同一份旧内容、后写的覆盖先写的，日志就丢行——而且
+	// 偏偏丢在出问题的那一刻（两边同时报错）。
+	p.logMu.Lock()
+	defer p.logMu.Unlock()
 	var reg models.AdobeRegistration
 	if err := p.db.Select("log").First(&reg, id).Error; err != nil {
 		return
@@ -879,7 +935,7 @@ func (p *Producer) captchaSolver(id uint, proxy string) adobereg.CaptchaSolver {
 	}
 	// 用户要求优先 YesCaptcha；失败时自动回退 2Captcha + 公网代理。
 	if yes != nil && two != nil {
-		return &captchaFallback{primary: yes, secondary: two, logf: logf}
+		return newCaptchaFallback(yes, two, logf, &p.arkoseStats)
 	}
 	if yes != nil {
 		return yes
