@@ -194,6 +194,14 @@
           <span class="field-hint">可选但推荐。填公网可访问的 HTTP 代理，如 http://user:pass@host:port；Arkose 打码工人需要它才能解题</span>
           <input id="set-captcha-proxy" class="px-input" type="text" spellcheck="false" autocomplete="off" placeholder="http://user:pass@host:port">
         </div>
+        <label class="switch-row">
+          <input id="set-adobe-arkose-reroll" type="checkbox">
+          <span class="switch-ui"></span>
+          <span class="switch-label">Adobe：Arkose 出题时换代理重碰免题（而不是死磕打码）</span>
+        </label>
+        <div class="field">
+          <span class="field-hint">推荐开启。Adobe 的 Arkose 多数会话会「免题放行」，真出题时打码又极少解得开。开启后一旦出题就换一条干净住宅 IP 重开、再碰一次免题，通常比打码更快更稳（最多重开 6 次）。关掉则改为坚持打码。</span>
+        </div>
         <div class="settings-foot">
           <button class="px-btn primary" onclick="saveCaptcha()">保存打码配置</button>
         </div>
@@ -251,6 +259,8 @@ async function loadSettings() {
   document.getElementById('set-captcha-key').value = d.captcha_2captcha_key || '';
   document.getElementById('set-yescaptcha-key').value = d.captcha_yescaptcha_key || '';
   document.getElementById('set-captcha-proxy').value = d.captcha_2captcha_proxy || '';
+  // 默认开启：未设置时视为开启（换代理重碰免题）。
+  document.getElementById('set-adobe-arkose-reroll').checked = d.adobe_arkose_reroll !== '0';
 }
 
 async function saveCaptcha() {
@@ -259,6 +269,7 @@ async function saveCaptcha() {
     captcha_2captcha_key: document.getElementById('set-captcha-key').value.trim(),
     captcha_yescaptcha_key: document.getElementById('set-yescaptcha-key').value.trim(),
     captcha_2captcha_proxy: document.getElementById('set-captcha-proxy').value.trim(),
+    adobe_arkose_reroll: document.getElementById('set-adobe-arkose-reroll').checked ? '1' : '0',
   };
   const r = await api('/api/settings', {
     method: 'PUT',

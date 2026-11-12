@@ -20,10 +20,6 @@ type Input struct {
 	// Engine 为 "browser" 时走旧的 Chromium 流程；默认（或 "protocol"）走纯协议。
 	Engine string
 
-	// EgressCheck 为 true 时先打开 api.ipify.org 打印 Chromium 实际出口 IP（排障用）。
-	// 默认关闭，省去每次注册前的一次整页加载。
-	EgressCheck bool
-
 	// WaitCode 返回 Adobe 发到邮箱的 6 位邮箱验证码（访问 Firefly 时触发）。
 	WaitCode func(ctx context.Context) (string, error)
 	Log      func(format string, a ...any)
@@ -35,6 +31,11 @@ type Input struct {
 
 	// Captcha 可选：注册中弹出 hCaptcha 图形验证时用它打码。为空则弹验证码直接判失败。
 	Captcha CaptchaSolver
+
+	// RerollOnArkose 为 true 时：Arkose 真出题就放弃本次会话、换一条代理重开，而不是去
+	// 打码。Arkose 是否出题基本是“按会话+IP 碰运气”，实测打码极少解得开，换个新会话再碰
+	// 一次“免题”往往比死磕打码更快、成功率更高。此时账号还没创建，重开不会浪费邮箱。
+	RerollOnArkose bool
 
 	// Trace 可选：排障用的详细跟踪输出（接口返回、页面状态变化）。生产环境留空，
 	// 不会写进账号日志；联网诊断时接到标准输出，用来核对 Adobe 页面的真实行为。

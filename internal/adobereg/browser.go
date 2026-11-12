@@ -78,6 +78,9 @@ func launchAdobeBrowser(in Input) (browser *rod.Browser, bridge *proxyutil.AuthB
 		// 与 grokreg 一致：Chrome 128 的 --headless 仍是旧无头，指纹差异大容易被拦，
 		// 必须显式 new headless。
 		l = l.Set("headless", "new")
+		// 尽量让无头也用真 GPU（本机有显卡时 WebGL 才不会报 SwiftShader——那是无头/
+		// 无 GPU 的明显特征，Arkose 会据此提高风险分）。拿不到 GPU 时自动回退，不会崩。
+		l = l.Set("use-angle", "d3d11").Set("ignore-gpu-blocklist")
 	}
 	l = l.
 		NoSandbox(true).
@@ -87,10 +90,22 @@ func launchAdobeBrowser(in Input) (browser *rod.Browser, bridge *proxyutil.AuthB
 		Set("disable-infobars").
 		Set("disable-popup-blocking").
 		Set("hide-crash-restore-bubble").
+		// 反检测：关掉 AutomationControlled，navigator.webdriver 才会是 false
+		// （这是 Arkose/各家风控权重最高的信号之一）。
+		Set("disable-blink-features", "AutomationControlled").
+		Set("lang", "en-US").
+		// 防 WebRTC 用非代理通道把真实 IP 捅出去（Arkose/Adobe 会比对 WebRTC 探到的 IP
+		// 与出口 IP 是否一致）。保留 WebRTC API 本身，只是不走非代理 UDP。
+		Set("force-webrtc-ip-handling-policy", "disable_non_proxied_udp").
+		Set("webrtc-ip-handling-policy", "disable_non_proxied_udp").
 		// 关掉站点隔离：让 arks-client.adobe.com 的 Arkose iframe 与父页同进程，
 		// 其 /fc/gt2/public_key/ 请求才能被父 page 的 HijackRequests 拦到（抓 blob）。
 		Set("disable-features", "PrivacySandboxSettings4,IsolateOrigins,site-per-process").
 		Set("disable-site-isolation-trials")
+	if strings.TrimSpace(in.Proxy) != "" {
+		// DNS 也走代理，别用本机 DNS 暴露真实位置；loopback 不走代理（认证桥在本地）。
+		l = l.Set("proxy-bypass-list", "<-loopback>")
+	}
 	debugPort, perr := availableLoopbackPort()
 	if perr != nil {
 		return nil, nil, nil, fmt.Errorf("分配 Chrome 调试端口失败: %w", perr)
@@ -101,6 +116,8 @@ func launchAdobeBrowser(in Input) (browser *rod.Browser, bridge *proxyutil.AuthB
 	} else {
 		l = l.Bin(chromePath)
 	}
+	// 启动前抹掉二进制里的 $cdc_ 指纹（每进程一次）。
+	patchAdobeChromeCDC(in)
 
 	if strings.TrimSpace(in.Proxy) != "" {
 		server, user, pass, perr := proxyutil.Parse(in.Proxy)
@@ -215,35 +232,28 @@ func registerBrowser(ctx context.Context, in Input) (res *Result, err error) {
 				err = fmt.Errorf("%w: %v", ErrSessionLanding, err)
 			}
 		}
-		if page != nil && in.SaveShot != nil {
+		// 可重试的“软失败”（换代理重开 / 代理不通）不算现场，别浪费一张截图。
+		if page != nil && in.SaveShot != nil && !errors.Is(err, ErrArkoseChallenged) && !errors.Is(err, ErrProxyUnusable) {
 			saveFailureShot(page, in)
 		}
 	}()
-	// 出口 IP 探测仅用于排障，默认跳过以省一次整页加载；需要时置 EgressCheck。
-	// 连探测页都打不开说明这条代理不通：还没碰过 Adobe，换一条代理重来即可，
-	// 不该算作这个邮箱的一次注册失败。
-	if proxyConfigured && in.EgressCheck {
-		if perr := rod.Try(func() {
-			checkPage := browser.Timeout(30 * time.Second).MustPage("https://api.ipify.org?format=json")
-			defer func() { _ = checkPage.Context(ctx).Close() }()
-			checkPage.MustWaitLoad()
-			if body, berr := checkPage.Element("body"); berr == nil && body != nil {
-				if value, terr := body.Text(); terr == nil {
-					in.logf("Chromium 实际代理出口: %s", trimText(value, 160))
-				}
-			}
-		}); perr != nil {
-			if cerr := ctx.Err(); cerr != nil {
-				return nil, cerr
-			}
-			return nil, fmt.Errorf("%w: 出口探测失败: %s", ErrProxyUnusable, trimText(perr.Error(), 120))
+	// 查出口 IP 的地理位置，用来把浏览器时区/定位/语言对齐到代理所在地（消除“IP 在
+	// 一地、浏览器却在另一地”的矛盾——这是人机校验的常用判据）。失败不阻断，顶多少对齐
+	// 一层；代理是不是真的通由后面首个导航来判定。
+	var geo *egressGeo
+	if proxyConfigured {
+		if geo = lookupEgressGeo(ctx, in.Proxy); geo != nil {
+			in.logf("Chromium 实际代理出口: %s（%s/%s，%s）", geo.Query, geo.CountryCode, geo.City, geo.Timezone)
+		} else {
+			in.logf("出口地理位置查询失败，跳过时区/定位对齐（不影响注册）")
 		}
 	}
 
 	page = browser.MustPage("")
-	if _, e := page.EvalOnNewDocument(adobeArkoseIDScript); e != nil {
-		in.logf("安装 Arkose 消息 id 监听失败: %v", e)
-	}
+	// 导航前把页面伪装成普通真人 Chrome（反检测脚本 + UA 品牌 + 时区/定位对齐）。
+	// 这些必须在任何导航之前设置好，Arkose 的 SDK 一加载就会读这些值。
+	applyAdobeStealth(page, browser, geo, in)
+
 	// Arkose 的 data[blob] 由站点 JS 运行时生成，只出现在 enforcement 请求
 	// /fc/gt2/public_key/ 的 postData 里（JS hook 抓不到）。这里拦截该请求、抠出
 	// blob 写回页面的 window.__arkBlob，供 arkoseInfo 读取后喂给打码服务。
@@ -261,33 +271,12 @@ func registerBrowser(ctx context.Context, in Input) (res *Result, err error) {
 	go arkoseRouter.Run()
 	defer func() { _ = arkoseRouter.Stop() }()
 	defer watch.start(page)()
-	_ = (proto.EmulationSetDeviceMetricsOverride{
-		Width:             1280,
-		Height:            900,
-		DeviceScaleFactor: 1,
-		Mobile:            false,
-	}).Call(page)
-	if in.Headless {
-		// 与 grokreg 一致：无头 Chrome 的 UA 带 HeadlessChrome 标记，会被 Adobe 风控拦住
-		// （页面停在加载动画），改回普通 Chrome。
-		if ver, verr := (proto.BrowserGetVersion{}).Call(browser); verr == nil {
-			if ua := cleanUserAgent(ver.UserAgent); ua != "" {
-				_ = (proto.EmulationSetUserAgentOverride{
-					UserAgent:      ua,
-					AcceptLanguage: "en-US,en;q=0.9",
-					// navigator.platform 必须和 UA 里的系统一致。这里曾写死成
-					// "Linux x86_64"，在 Windows 上就成了“UA 说 Windows、platform 说
-					// Linux”的自相矛盾指纹，这类矛盾是人机校验常用的判据。
-					Platform: platformForUA(ua),
-				}).Call(page)
-			}
-		}
-	}
 
 	if err = openSignInPage(ctx, page, in); err != nil {
 		return nil, err
 	}
 	in.logf("Adobe 登录页已加载")
+	traceFingerprint(page, in)
 
 	if err = gotoCreateForm(ctx, page, in); err != nil {
 		if cerr := ctx.Err(); cerr != nil {
@@ -617,12 +606,9 @@ func RescueRide(ctx context.Context, in Input, cookies []map[string]any) (res *R
 	browser := rootBrowser.Context(ctx)
 
 	page := browser.MustPage("")
-	_ = (proto.EmulationSetDeviceMetricsOverride{
-		Width:             1280,
-		Height:            900,
-		DeviceScaleFactor: 1,
-		Mobile:            false,
-	}).Call(page)
+	// 救回也套同一套反检测（webdriver/品牌/UA 一致）；救回只验证已有会话、不碰 Arkose
+	// 建号，所以省掉出口地理查询那一步（geo 传 nil）。
+	applyAdobeStealth(page, browser, nil, in)
 
 	if err := setAdobeCookies(page, cookies); err != nil {
 		return nil, fmt.Errorf("还原 cookie 失败: %w", err)
@@ -883,8 +869,8 @@ func fillStep1(ctx context.Context, page *rod.Page, in Input, w *signupWatch) er
 				selGone(page, `input[name="password"]`)
 		}
 		if err := submitAndAdvance(ctx, page, in, w, leftStep1, 60*time.Second); err != nil {
-			if isCtxError(err) {
-				return err
+			if isCtxError(err) || errors.Is(err, ErrArkoseChallenged) {
+				return err // 换代理重开类：直接上交，别在本浏览器里重试
 			}
 			if ctx.Err() != nil {
 				// ctx 已结束但错误本身带着更具体的原因（如打码一直没解出）：保留它，不再重试。
@@ -1061,12 +1047,16 @@ func fillStep2(ctx context.Context, page *rod.Page, in Input, w *signupWatch) er
 	}
 	in.logf("已填写姓名与生日(%d/%d)/地区: %s", month+1, year, trimText(set.Value.Str(), 80))
 
+	// 提交“创建账号”会立刻触发 Arkose。先做几秒真人交互（鼠标漂移+停顿），把这次会话的
+	// 行为分抬一点，提高 Arkose 免题放行的概率——原来填完表单 3 秒内就提交，太机械。
+	humanBeforeArkose(ctx, page)
+
 	// 提交后等待离开姓名步（姓名框消失）或出现邮箱验证。
 	leftStep2 := func() bool {
 		return selGone(page, `input[name="firstname"]`) || onEmailVerify(page, pageURL(page))
 	}
 	if err := submitAndAdvance(ctx, page, in, w, leftStep2, 60*time.Second); err != nil {
-		if isCtxError(err) || errors.Is(err, ErrAccountExists) || errors.Is(err, ErrProxyUnusable) {
+		if isCtxError(err) || errors.Is(err, ErrAccountExists) || errors.Is(err, ErrProxyUnusable) || errors.Is(err, ErrArkoseChallenged) {
 			return err
 		}
 		return fmt.Errorf("提交创建账号失败: %w", err)
@@ -1103,6 +1093,10 @@ var errVerifyStalled = errors.New("提交后 Adobe 长时间没有结果，处�
 // ErrAccountExists 表示 Adobe 明确提示该邮箱已有账号。此时继续重试注册页
 // 没有意义，应改用库存密码登录复用这个账号。
 var ErrAccountExists = errors.New("Adobe 邮箱已有账号")
+
+// ErrArkoseChallenged 表示 Arkose 真出了图形验证，而本次选择“换代理重开”而不是打码。
+// 此刻账号还没创建，上层换一条代理重来即可（再碰一次“免题”），不浪费邮箱。
+var ErrArkoseChallenged = errors.New("Arkose 出了图形验证，换会话重碰免题")
 
 // onCaptchaPuzzle 检测 hCaptcha 验证弹窗（"Please solve a few puzzles"）。
 func onCaptchaPuzzle(page *rod.Page) bool {
@@ -1143,16 +1137,9 @@ const maxCaptchaSolves = 2
 // 直接报错，避免无限循环。
 const maxArkoseSolves = 4
 
-// adobeArkoseIDScript 在页面脚本之前挂上 message 监听，记录 Arkose iframe
-// 发给父页面的消息 id。父页面 Arkose API 校验的 id 是它自己生成的 io.id，
-// 不是 iframe hash 里的 session；直接拿 hash 里的 session 注入会被丢弃。
-const adobeArkoseIDScript = `window.__adobeArkId = ''; window.__arkBlob = '';
-window.addEventListener('message', function (e) {
-  try {
-    var d = (typeof e.data === 'string') ? JSON.parse(e.data) : e.data;
-    if (d && d.id && d.message) { window.__adobeArkId = d.id; }
-  } catch (_) {}
-}, true);`
+// Arkose 的消息 id / blob 捕获逻辑已并入 adobeStealthJS（见 stealth.go），由
+// applyAdobeStealth 在导航前统一 EvalOnNewDocument 注入。父页面 Arkose API 校验的 id 是
+// 它自己生成的 io.id，不是 iframe hash 里的 session；直接拿 hash 里的 session 注入会被丢弃。
 
 // arkoseChallenge 是 Arkose enforcement iframe 里的打码参数。iframe 的 hash
 // 形如 #<publickey>&<session-id>&<parent-origin>；GameURL 是内层 game-core
@@ -1440,9 +1427,9 @@ const (
 	reclickEvery = 8 * time.Second
 	// arkoseQuiet Arkose 最后一次网络活动之后多久内仍视为“校验还在进行”。
 	arkoseQuiet = 15 * time.Second
-	// verifyLimit 人机校验“既不出题也不放行”最多等多久。慢代理下 Arkose 光是加载
-	// 就可能要一分钟，这里放宽到 150 秒；再久就按超时处理。
-	verifyLimit = 150 * time.Second
+	// verifyLimit 人机校验“既不出题也不放行”最多等多久。实测免题放行是秒级、自行完成
+	// 也就十几二十秒；等到 90 秒还没结论基本就是这条出口上 Arkose 卡死了，换一条更划算。
+	verifyLimit = 90 * time.Second
 )
 
 // submitAndAdvance 点击当前表单主按钮（Continue / Create account），并等到页面真正
@@ -1529,7 +1516,13 @@ func submitAndAdvance(ctx context.Context, page *rod.Page, in Input, w *signupWa
 			(!lastClick.IsZero() && w.arkoseBusySince(lastClick, arkoseQuiet)))
 		switch {
 		case gameURL != "":
-			// 真的出题了：打码。
+			// 真的出题了。默认不打码（实测基本解不开），直接放弃本次会话、换代理重开，
+			// 再碰一次“免题”往往更快更稳；账号还没创建，重开不浪费邮箱。
+			if in.RerollOnArkose {
+				in.logf("Arkose 出题了：放弃本次会话，换一条代理重开（比死磕打码更快命中免题）")
+				return ErrArkoseChallenged
+			}
+			// 配置成坚持打码时才走打码。
 			if in.Captcha == nil {
 				return errArkosePuzzle
 			}
@@ -1586,6 +1579,11 @@ func submitAndAdvance(ctx context.Context, page *rod.Page, in Input, w *signupWa
 				}
 			}
 			if time.Since(verifyingSince) > verifyLimit {
+				// 卡死的会话和“出题”一样，换一条代理重开最划算（账号还没创建）。
+				if in.RerollOnArkose {
+					in.logf("人机校验卡住（既没出题也没放行），换一条代理重开")
+					return ErrArkoseChallenged
+				}
 				return errVerifyStalled
 			}
 			touch()

@@ -39,6 +39,10 @@ const (
 
 	// maxProxyAttempts 代理连第一个页面都打不开时，最多换几条代理（含第一条）。
 	maxProxyAttempts = 3
+
+	// maxArkoseRerolls Arkose 出题时“换代理重开再碰免题”的最多次数（含第一次）。
+	// 实测每个新会话约有两三成概率免题放行，碰 6 次命中的概率已很高，再多性价比下降。
+	maxArkoseRerolls = 6
 )
 
 var digitCodeRe = regexp.MustCompile(`\b(\d{6})\b`)
@@ -503,20 +507,48 @@ func (p *Producer) run(id uint) {
 
 	p.appendLog(id, "开始 Adobe 邮箱注册")
 	var (
-		res   *adobereg.Result
-		err   error
-		proxy string
+		res          *adobereg.Result
+		err          error
+		proxy        string
+		proxyRetries int
+		arkoseRolls  int
 	)
-	for attempt := 1; ; attempt++ {
+retryLoop:
+	for {
 		res, proxy, err = p.registerOnce(ctx, id, reg)
-		if err == nil || !errors.Is(err, adobereg.ErrProxyUnusable) || ctx.Err() != nil || attempt >= maxProxyAttempts {
+		if err == nil || ctx.Err() != nil {
 			break
 		}
-		// 这条代理连第一个页面都打不开，Adobe 那边还什么都没提交：换一条代理重来，
-		// 不把它记成这个邮箱的一次注册失败（否则它会白白进入失败冷却）。
-		p.appendLog(id, fmt.Sprintf("%v；换一条代理重试（%d/%d）", err, attempt, maxProxyAttempts-1))
+		switch {
+		case errors.Is(err, adobereg.ErrArkoseChallenged):
+			// Arkose 出题了：本次会话没碰到“免题”。账号还没创建，换一条代理重开再碰一次。
+			arkoseRolls++
+			if arkoseRolls >= maxArkoseRerolls {
+				break retryLoop
+			}
+			p.appendLog(id, fmt.Sprintf("Arkose 出题，换一条代理重开再碰免题（%d/%d）", arkoseRolls, maxArkoseRerolls-1))
+		case errors.Is(err, adobereg.ErrProxyUnusable):
+			// 这条代理连第一个页面都打不开，Adobe 那边还什么都没提交：换一条代理重来，
+			// 不把它记成这个邮箱的一次注册失败（否则它会白白进入失败冷却）。
+			proxyRetries++
+			if proxyRetries >= maxProxyAttempts {
+				break retryLoop
+			}
+			p.appendLog(id, fmt.Sprintf("%v；换一条代理重试（%d/%d）", err, proxyRetries, maxProxyAttempts-1))
+		default:
+			break retryLoop
+		}
 	}
 	if err != nil {
+		if errors.Is(err, adobereg.ErrArkoseChallenged) {
+			// 连续多次都被 Arkose 出题、没碰到免题：如实记为失败，等冷却后再试或换更干净的 IP。
+			p.appendLog(id, "连续多次都被 Arkose 出题，没碰到免题放行，本轮放弃（稍后重试或换更干净的住宅 IP）")
+			p.db.Model(&models.AdobeRegistration{}).Where("id = ?", id).Updates(map[string]any{
+				"status": "register_failed",
+				"note":   "【被风控(建议换IP)】 连续多次 Arkose 出题、未碰到免题放行，可稍后重试或换更干净的住宅 IP",
+			})
+			return
+		}
 		if errors.Is(err, adobereg.ErrAccountExists) {
 			p.appendLog(id, "该邮箱已有 Adobe 账号，已跳过（不重复注册/不登录）")
 			p.db.Model(&models.AdobeRegistration{}).Where("id = ?", id).Updates(map[string]any{
@@ -597,9 +629,10 @@ func (p *Producer) registerOnce(ctx context.Context, id uint, reg models.AdobeRe
 		// 普遍下发 Arkose、且协议拿到的是解不开的加密 blob，故默认协议不可用时切这里）。
 		Engine:   p.Setting("adobe_engine"),
 		Headless: p.SettingOn("adobe_headless"),
-		// 出口 IP 探测默认关闭以提速；需排障时置 adobe_egress_check=1。
-		EgressCheck: p.SettingOn("adobe_egress_check"),
-		Captcha:     p.captchaSolver(id, captchaProxy),
+		Captcha:  p.captchaSolver(id, captchaProxy),
+		// Arkose 出题时默认换代理重碰“免题”（实测比打码更快更稳）。想改回死磕打码：
+		// 设置 adobe_arkose_reroll=0。
+		RerollOnArkose: strings.TrimSpace(p.Setting("adobe_arkose_reroll")) != "0",
 		Log: func(f string, a ...any) {
 			p.appendLog(id, fmt.Sprintf(f, a...))
 		},
@@ -720,10 +753,9 @@ func (p *Producer) runRescue(id uint) {
 	defer cancelRun()
 	since := time.Now().Add(-15 * time.Second)
 	in := adobereg.Input{
-		Email:       reg.Email,
-		Proxy:       lease.Proxy,
-		Headless:    p.SettingOn("adobe_headless"),
-		EgressCheck: p.SettingOn("adobe_egress_check"),
+		Email:    reg.Email,
+		Proxy:    lease.Proxy,
+		Headless: p.SettingOn("adobe_headless"),
 		Log: func(f string, a ...any) {
 			p.appendLog(id, fmt.Sprintf(f, a...))
 		},
