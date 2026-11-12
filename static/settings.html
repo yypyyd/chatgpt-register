@@ -177,16 +177,16 @@
         <label class="switch-row">
           <input id="set-captcha-enabled" type="checkbox">
           <span class="switch-ui"></span>
-          <span class="switch-label">启用打码（YesCaptcha 优先，其次 2Captcha）</span>
+          <span class="switch-label">启用打码（先试 YesCaptcha，不通过时自动改用 2Captcha）</span>
         </label>
         <div class="field">
           <label>YesCaptcha API Key</label>
-          <span class="field-hint">推荐。Adobe 当前使用的 Arkose 用 YesCaptcha 更稳；未填写时回退 2Captcha</span>
+          <span class="field-hint">可选。注意：YesCaptcha 官方已把 Arkose（FunCaptcha）token 标为「暂不推荐」，实测它给的 token 会被 Adobe 拒绝；只做 Adobe 的话留空、只填 2Captcha 即可</span>
           <input id="set-yescaptcha-key" class="px-input" type="text" spellcheck="false" autocomplete="off" placeholder="YesCaptcha clientKey">
         </div>
         <div class="field">
           <label>2Captcha API Key</label>
-          <span class="field-hint">备用。未启用或都未填写时，弹出图形验证仍按注册失败处理</span>
+          <span class="field-hint">Adobe 的 Arkose 目前只有它给的 token 被接受过。未启用或都未填写时，弹出图形验证按注册失败处理</span>
           <input id="set-captcha-key" class="px-input" type="text" spellcheck="false" autocomplete="off" placeholder="32 位 key">
         </div>
         <div class="field">

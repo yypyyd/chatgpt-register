@@ -224,7 +224,13 @@ Grok 跟随官网的 JSON 注册流程，通过 Node.js 执行官网 Castle SDK�
 
 - **自动流程**：默认通过协议创建账号、密码登录、验证邮箱并保存 IMS Cookie；仅在需要补做邮箱身份核验时恢复浏览器，不采集 ARP。
 - **验证码自动读取**：复用现有邮箱池（同 Grok 自动模式），按发件人/主题/正文特征筛出 Adobe 邮件并提取 6 位码，每条记录独立记录所用邮箱。
-- **图形验证**：Adobe 建号提交时会弹 hCaptcha 或 Arkose FunCaptcha。启用打码后会自动识别：优先 2Captcha（需在设置里填一条公网可访问的「2Captcha 打码代理」，Arkose 工人需要它），也可填 YesCaptcha。Arkose 使用内层 game-core iframe 的 URL 作为 pageurl，返回的 token 以 Arkose 完成事件回送给页面；`UNSOLVABLE` 会自动重新提交。
+- **人机校验（Arkose）**：Adobe 每次建号都会跑 Arkose，但多数时候**不出题**——要么会话直接免题（`sup=1`），要么校验框全屏显示十秒左右后自行完成。流程以建号接口 `POST /signin/v2/accounts` 的真实返回为准（`200` 即账号已建成），不会因为“没等到谜题”就判打码失败。
+  - 真出题（出现 game-core iframe）时才调用打码：按设置先试 YesCaptcha、再 2Captcha（需填一条公网可访问的「2Captcha 打码代理」）。game-core iframe 的 URL 作为 pageurl，token 以 Arkose 完成事件回送给页面；`UNSOLVABLE` 会自动重新提交。
+  - 打码服务“返回了 token”不代表 Adobe 认它：建号接口回 `captcha_required` 即视为被拒，随即换另一家打码。YesCaptcha 官方已把 FunCaptcha token 标为暂不推荐，其 token 连续 2 次被拒后，本次运行内的后续注册直接用 2Captcha。
+  - 取打码结果时的网络抖动（超时、网关 5xx）不会让整次打码作废，会继续轮询。
+- **代理不通时自动换代理**：出口探测失败、注册页一直停在加载动画、或 Arkose 在这条出口上加载不出来（页面在没有校验结果的情况下提交被拒）时，此时尚未建号，自动换一条代理重试（最多 3 条），不计入该邮箱的失败冷却。
+- **已建号不丢号**：建号接口一旦返回成功，后续任何一步出错（核验页打不开、读邮箱超时、任务被停止或超时）都会尽量保存已登录的会话；身份核验首次未过会再试一次，仍未过的号标为失效，可用「救回」补过。
+- **不会卡死**：单次注册上限 12 分钟，页面操作全部跟随任务取消；页面卡住时任务会正常收尾并释放并发槽位。
 - **批量生产 / 单个注册 / 停止 / 日志 / 失败截图 / 删除**：与 Grok 页面一致。
 - **登录会话与生图会话**：注册端只保存 Cookie，通过 cookie→token 交换检查登录有效性，不采集或要求 ARP；2api 等下游在实际生成时维护 access token、ARP 和请求参数。
   - 保留 Adobe 邮箱身份核验（ride）；仅在需要该核验时恢复浏览器，不再等待 Firefly/Sherlock SDK。
