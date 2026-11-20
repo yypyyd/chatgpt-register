@@ -171,6 +171,22 @@ func main() {
 		api.POST("/lovart/registrations/livecheck", h.LovartLiveCheckStart)
 		api.GET("/lovart/registrations/livecheck/status", h.LovartLiveCheckStatus)
 		api.POST("/lovart/registrations/:id/livecheck", h.LovartLiveCheckOne)
+		api.GET("/devin/registrations", h.DevinList)
+		api.DELETE("/devin/registrations", h.DevinDeleteAll)
+		api.POST("/devin/registrations", h.DevinStart)
+		api.POST("/devin/produce", h.DevinProduce)
+		api.GET("/devin/produce/status", h.DevinProduceStatus)
+		api.POST("/devin/produce/stop", h.DevinProduceStop)
+		api.POST("/devin/registrations/:id/code", h.DevinSubmitCode)
+		api.POST("/devin/registrations/:id/stop", h.DevinStop)
+		api.DELETE("/devin/registrations/:id", h.DevinDelete)
+		api.GET("/devin/registrations/:id/logs", h.DevinLog)
+		api.GET("/devin/registrations/:id/shot", h.DevinShot)
+		api.POST("/devin/download", h.DevinDownload)
+		api.POST("/devin/registrations/livecheck", h.DevinLiveCheckStart)
+		api.GET("/devin/registrations/livecheck/status", h.DevinLiveCheckStatus)
+		api.POST("/devin/registrations/:id/livecheck", h.DevinLiveCheckOne)
+		api.POST("/devin/registrations/:id/cli-session", h.DevinRefreshCLISession)
 
 		api.GET("/gmail/registrations", h.GmailList)
 		api.DELETE("/gmail/registrations", h.GmailDeleteAll)
@@ -195,7 +211,7 @@ func main() {
 	}
 	httpFS := http.FS(sub)
 	r.StaticFS("/static", httpFS)
-	for _, p := range []string{"login", "dashboard", "mailboxes", "accounts", "grok", "adobe", "leonardo", "lovart", "gmail", "settings"} {
+	for _, p := range []string{"login", "dashboard", "mailboxes", "accounts", "grok", "adobe", "leonardo", "lovart", "devin", "gmail", "settings"} {
 		p := p
 		r.GET("/"+p, func(c *gin.Context) { c.FileFromFS(p+".html", httpFS) })
 	}

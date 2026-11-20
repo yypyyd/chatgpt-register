@@ -80,6 +80,10 @@ func (h *Handler) dashChannels() []dashChannel {
 			p := h.LovartProducer.Snapshot()
 			return dashProgress{running: p.Running, runningNum: p.RunningNum, pending: p.Pending}
 		}},
+		{"devin", "Devin", "/devin", &models.DevinRegistration{}, func() dashProgress {
+			p := h.DevinProducer.Snapshot()
+			return dashProgress{running: p.Running, runningNum: p.RunningNum, pending: p.Pending}
+		}},
 	}
 }
 
