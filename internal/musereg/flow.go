@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -83,6 +84,10 @@ func (r *runner) run(ctx context.Context) (*Result, error) {
 	res := &r.res
 	res.Country = r.in.Country
 	page := r.p()
+	// 临时抓包（MUSE_NETLOG=文件路径）：把注册全程 HTTP 流量写 jsonl，评估全协议化可行性。
+	if lp := strings.TrimSpace(os.Getenv("MUSE_NETLOG")); lp != "" {
+		startNetCapture(page, lp, r.log)
+	}
 
 	// 1. 打开入口：直连模式直接去 muse.ai（渠道代理即出口），否则经 Shifter。
 	entry := targetSite
