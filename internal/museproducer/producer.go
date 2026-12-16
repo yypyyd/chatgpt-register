@@ -536,6 +536,10 @@ func (p *Producer) run(id uint) {
 	}
 	since := time.Now().Add(-30 * time.Second)
 
+	// 邀请：本次注册若成功激活，会兑一个「还有名额」的推荐码（双方各 +1B token）。
+	// 这里一次选定并预占名额，避免换代理重试时重复占用。
+	refEmail, refCode := p.pickReferrer(id)
+
 	// 出口 IP 查重：一个出口只建一个号。直连模式下重复时换一个代理重试。
 	store := exitIPStore{db: p.db}
 	// 失败可重试的错误都发生在提交邮箱之前（代理/跳转/IP 查重），整轮重来不会丢邮箱状态；
@@ -549,13 +553,15 @@ func (p *Producer) run(id uint) {
 			runCtx, cancelRun = lease.Context(ctx)
 		}
 		in := musereg.Input{
-			Email:    regEmail,
-			Country:  p.country(),
-			BitAPI:   p.bitAPI(),
-			Headless: p.SettingOn("muse_headless"),
-			Direct:   direct,
-			Proxy:    lease.Proxy,
-			ExitIPs:  store,
+			Email:         regEmail,
+			Country:       p.country(),
+			BitAPI:        p.bitAPI(),
+			Headless:      p.SettingOn("muse_headless"),
+			Direct:        direct,
+			Proxy:         lease.Proxy,
+			ExitIPs:       store,
+			ReferrerCode:  refCode,
+			ReferrerEmail: refEmail,
 			Log: func(f string, a ...any) {
 				p.appendLog(id, fmt.Sprintf(f, a...))
 			},
@@ -619,6 +625,8 @@ func (p *Producer) run(id uint) {
 			"status": "register_failed",
 			"note":   prodcore.Truncate("【"+prodcore.ClassifyFailure(err.Error())+"】 "+err.Error(), 500),
 		})
+		// 预占的推荐名额没用上，还回去。
+		p.releaseReferrer(refEmail)
 		// 连续被风控拒绝就停批：继续打只会把整批出口 IP 都烧掉。
 		if musereg.IsRefusal(err) {
 			p.noteRefusal(id)
@@ -640,6 +648,14 @@ func (p *Producer) run(id uint) {
 		"country":   res.Country,
 		"page_text": prodcore.Truncate(res.PageText, 255),
 		"auth_data": string(authBytes),
+		// 邀请 / token：自己的邀请码与被兑次数；本次是否兑了推荐码（+1B token）。
+		"invite_code":     res.InviteCode,
+		"invite_link":     res.InviteLink,
+		"invite_max_uses": res.InviteMaxUses,
+		"invite_redeemed": res.InviteRedeemed,
+	}
+	if res.ReferredBy != "" {
+		fields["referred_by"] = res.ReferredBy
 	}
 	// 浏览器会话快照（cookies / cookie_header / UA / 时区 / 屏幕）：号池恢复登录态用。
 	if len(res.Session) > 0 {
@@ -690,6 +706,46 @@ func (p *Producer) run(id uint) {
 		fields["note"] = prodcore.Truncate(note, 500)
 		p.db.Model(&models.MuseRegistration{}).Where("id = ?", id).Updates(fields)
 	}
+
+	// 邀请：API 回读的 use_count 可能比预占值大（别人兑了本号的码），只增不减。
+	if res.InviteUseCount > 0 {
+		p.db.Model(&models.MuseRegistration{}).Where("id = ? AND invite_use_count < ?", id, res.InviteUseCount).
+			Update("invite_use_count", res.InviteUseCount)
+	}
+	// 预占的推荐名额没用上（没激活 / 没兑成）就还回去。
+	if refCode != "" && (res.Landing != "ready" || !res.InviteRedeemed) {
+		p.releaseReferrer(refEmail)
+	}
+}
+
+// pickReferrer 给本次注册挑一个「还有名额」的推荐人（邀请码）：
+// 优先用名额被兑得最少的号（均匀铺开），并预占 1 个名额避免并发超用。
+// 返回 (推荐人邮箱, 邀请码)；没有可用码时都为空（本次不兑邀请码，只揭示自己的码）。
+func (p *Producer) pickReferrer(selfID uint) (string, string) {
+	var rows []models.MuseRegistration
+	if err := p.db.Where("status = ? AND invite_code <> '' AND invite_max_uses > 0 AND invite_use_count < invite_max_uses AND id <> ?",
+		"registered", selfID).
+		Order("invite_use_count asc, id asc").Limit(1).Find(&rows).Error; err != nil || len(rows) == 0 {
+		return "", ""
+	}
+	ref := rows[0]
+	res := p.db.Model(&models.MuseRegistration{}).
+		Where("id = ? AND invite_use_count < invite_max_uses", ref.ID).
+		Update("invite_use_count", gorm.Expr("invite_use_count + 1"))
+	if res.Error != nil || res.RowsAffected == 0 {
+		return "", ""
+	}
+	return ref.Email, ref.InviteCode
+}
+
+// releaseReferrer 回滚预占的推荐名额（注册失败 / 没兑成时）。
+func (p *Producer) releaseReferrer(email string) {
+	if strings.TrimSpace(email) == "" {
+		return
+	}
+	p.db.Model(&models.MuseRegistration{}).
+		Where("email = ? AND invite_use_count > 0", email).
+		Update("invite_use_count", gorm.Expr("invite_use_count - 1"))
 }
 
 func (p *Producer) waitManualCode(ctx context.Context, id uint) (string, error) {

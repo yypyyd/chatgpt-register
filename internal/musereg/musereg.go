@@ -40,6 +40,10 @@ type Input struct {
 	// DryRun 演练模式：跑到"邮箱已填好、Continue 可用"就停，不提交、不发验证码请求。
 	// 用于验证门禁/出口 IP/输入框/按钮在真实站点上是否正常（不会创建账号）。
 	DryRun bool
+	// ReferrerCode / ReferrerEmail 本次注册要兑换的邀请码（来自已激活号；兑换成功双方各 +1B token）。
+	// 为空表示不兑换（只揭示自己的邀请码）。
+	ReferrerCode  string
+	ReferrerEmail string
 	// WaitCode 等待验证码邮件，返回 4-8 位验证码。由 producer 注入（IMAP 收信）。
 	WaitCode func(ctx context.Context) (string, error)
 	// Log 过程日志。
@@ -72,6 +76,14 @@ type Result struct {
 	Activated bool
 	// ActivationDetail 激活验收的接口返回摘要（失败时用于归因；成功时含 vm_id）。
 	ActivationDetail string
+	// 邀请 / token（激活后处理）：自己的邀请码、被兑次数，以及本次是否兑了推荐码。
+	InviteCode     string
+	InviteLink     string
+	InviteMaxUses  int
+	InviteUseCount int
+	InviteRedeemed bool
+	ReferredBy     string
+	InviteDetail   string
 }
 
 const (

@@ -502,3 +502,16 @@ Adobe 注册与 ChatGPT、Grok 完全隔离：独立数据表 `adobe_registratio
 **验证**：#45（ShifrinSutphin57@outlook.com）激活后实测 `auth/check` 200 ok:true、`session` status=assigned vm_id=d827b24b-…；导出 web：13 个 cookie 全是 muse.ai/.muse.ai（datr/ps_l/ps_n/wd/dpr/hatch_native_auth_temp/hatch_native_auth_device/_fbp/hatch_sess/__Host-hatch_one_tap/layout_state/theme/hatch_vml），cookie_header 仅 muse 域。
 
 **影响范围**：`internal/musereg`、`internal/museproducer`、`internal/handlers`、`internal/prodcore`、README。
+
+### 2026-12-16 - Muse：邀请码 + token 自动互邀（每号 3 名额、双方各 +1B token）
+
+**背景**：Muse 邀请机制——每号一个邀请码（需 `POST /api/hatch/invite` 揭示才会在 GET 里出现），`max_uses=3`；新号兑码后双方各 +1B token（永不过期）；须注册后 48h 内兑，每号只能兑 1 次（`has_redeemed_invite_code`）；兑过码的号仍能揭示并分享自己的码（实测 #45 → `80A3AL`）。接口：`GET/POST /api/hatch/invite`、`POST /api/hatch/invite-code/redeem {code, supportsRedemptionStatus:true}` → `{"success":true,"redemptionStatus":"redeemed","waitlistStatus":"admitted"}`。实测 #45 兑 #46 的 `FZGDNP` 成功，`use_count` 1→`uses_remaining` 2。
+
+**变更**：
+- `internal/models/muse.go`：新增 `invite_code`、`invite_link`、`invite_max_uses`、`invite_use_count`、`invite_redeemed`、`referred_by` 列。
+- `internal/musereg`：`Input.ReferrerCode/ReferrerEmail`；`Result.Invite*`；`setupInvite`（激活后：reveal 自己的码 → 读 invite → 若有推荐码且未兑过 → redeem → 回读 `has_redeemed_invite_code` 确认；兑换后自己的码若被隐藏则再 reveal）。
+- `internal/museproducer`：`pickReferrer`（`status=registered`、`invite_code<>''`、`invite_use_count < invite_max_uses`，按 `invite_use_count asc, id asc` 均匀选；`invite_use_count+1` 预占，失败 `releaseReferrer` 回滚）；run 结束时写 invite 列；`InviteUseCount` 只增不减。
+- `internal/handlers/muse.go`：导出（json/web/array）新增 `invite_code`、`invite_link`、`invite_max_uses`、`invite_use_count`、`invite_uses_left`、`invite_redeemed`、`referred_by`。
+- 21 个已注册号按「环式」补领（全部成功，均 `has_redeemed_invite_code=true`）：#46 码被 #45 与 #1 兑；#2←#1、#3←#2 … #46←#44；#40 补领时已是已兑状态（未用 #39 的码，故 `referred_by` 置空）；#45 已兑 #46。用满情况：#46 被兑 2 次（剩 1 名额）；#1..#37、#40、#42、#44 各被兑 1 次（各剩 2 名额）；#39 的 `AE4WBD` 与 #45 的 `80A3AL` 未被兑（各 3 名额，供后续新号优先选用）。
+
+**影响范围**：`internal/models`、`internal/musereg`、`internal/museproducer`、`internal/handlers`、README。

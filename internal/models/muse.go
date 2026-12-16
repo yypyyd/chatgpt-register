@@ -22,6 +22,16 @@ type MuseRegistration struct {
 	// PageText 是落地页文字片段，用于人工复核 waitlist/unknown。
 	PageText string `gorm:"size:255" json:"page_text"`
 
+	// 邀请 / token（Muse 邀请机制：每个号有自己的邀请码，最多 3 次兑换；新号兑码后双方各 +1B token）。
+	// InviteCode 由激活后 POST /api/hatch/invite 揭示；InviteUseCount 是本号邀请码被兑次数
+	// （含生产者预占名额）；InviteRedeemed 表示本号是否已兑过别人的码；ReferredBy 是推荐人邮箱。
+	InviteCode     string `gorm:"size:32" json:"invite_code"`
+	InviteLink     string `gorm:"size:255" json:"invite_link"`
+	InviteMaxUses  int    `gorm:"default:0" json:"invite_max_uses"`
+	InviteUseCount int    `gorm:"default:0" json:"invite_use_count"`
+	InviteRedeemed bool   `gorm:"default:false" json:"invite_redeemed"`
+	ReferredBy     string `gorm:"size:255" json:"referred_by"`
+
 	AuthData string `gorm:"type:text" json:"-"`
 	// Session 是浏览器会话快照 JSON（cookies / cookie_header / user_agent / 时区/屏幕等），
 	// 供号池恢复登录态；Shifter 模式下 cookie 属 Shifter 域（mode 字段标明），复用价值有限。

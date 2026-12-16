@@ -314,6 +314,8 @@ func (r *runner) run(ctx context.Context) (*Result, error) {
 		if ok, detail := r.activateWorkspace(ctx); ok {
 			res.Activated = true
 			res.ActivationDetail = detail
+			// 激活后处理邀请：揭示自己的邀请码；若带了推荐码且尚未兑过，兑换它（双方各 +1B token）。
+			r.setupInvite(ctx)
 		} else {
 			res.Activated = false
 			res.ActivationDetail = detail
@@ -641,6 +643,122 @@ func (r *runner) activateWorkspace(ctx context.Context) (bool, string) {
 	}
 	r.log("工作区激活超时（%v）: %s", activationTimeout, last.Raw)
 	return false, last.Raw
+}
+
+// readInvite 读取 GET /api/hatch/invite（自己的邀请码 / 名额 / 是否已兑过）。
+func (r *runner) readInvite() map[string]any {
+	f := museFrame(r.p())
+	if f == nil {
+		return nil
+	}
+	v, err := f.evalMain(`async () => { try { const r = await fetch('/api/hatch/invite', {credentials:'include'}); return await r.text(); } catch (e) { return ''; } }`)
+	if err != nil {
+		return nil
+	}
+	var m map[string]any
+	if json.Unmarshal([]byte(v.Str()), &m) != nil {
+		return nil
+	}
+	return m
+}
+
+// revealInvite 调 POST /api/hatch/invite 生成/揭示自己的邀请码（幂等；只 GET 时未揭示的号 code 为 null）。
+func (r *runner) revealInvite() {
+	f := museFrame(r.p())
+	if f == nil {
+		return
+	}
+	_, _ = f.evalMain(`async () => { try { await fetch('/api/hatch/invite', {method:'POST', credentials:'include'}); } catch (e) {} return true; }`)
+}
+
+// applyInvite 把 /api/hatch/invite 的返回写进 Result（code/link/max_uses/use_count/has_redeemed）。
+func (r *runner) applyInvite(inv map[string]any) {
+	if inv == nil {
+		return
+	}
+	if s, ok := inv["code"].(string); ok && s != "" {
+		r.res.InviteCode = s
+	}
+	if s, ok := inv["invite_link"].(string); ok && s != "" {
+		r.res.InviteLink = s
+	}
+	if v, ok := inv["max_uses"].(float64); ok {
+		r.res.InviteMaxUses = int(v)
+	}
+	if v, ok := inv["use_count"].(float64); ok {
+		r.res.InviteUseCount = int(v)
+	}
+	if b, ok := inv["has_redeemed_invite_code"].(bool); ok {
+		r.res.InviteRedeemed = b
+	}
+}
+
+// setupInvite 工作区激活后的邀请处理（必须在注册时的同一浏览器/出口下做）：
+//  1. 揭示并读取自己的邀请码（POST /api/hatch/invite → GET），记录 code/链接/名额/已用次数；
+//  2. 若本次带了推荐码（in.ReferrerCode）且本号还没兑过，兑换它：
+//     POST /api/hatch/invite-code/redeem {code} → 双方各 +1B token（注册后 48h 内有效）；
+//  3. 回读确认 has_redeemed_invite_code=true；自己的码若被隐藏则再揭示一次。
+func (r *runner) setupInvite(ctx context.Context) {
+	if museFrame(r.p()) == nil {
+		r.log("邀请：页面无 muse frame，跳过邀请处理")
+		return
+	}
+	r.revealInvite()
+	sleepCtx(ctx, 800*time.Millisecond)
+	inv := r.readInvite()
+	if inv == nil {
+		r.log("邀请：读取邀请信息失败，跳过")
+		return
+	}
+	r.applyInvite(inv)
+	r.log("邀请：自己的邀请码 %q（名额 %d/%d 已用）| 已兑过=%v",
+		r.res.InviteCode, r.res.InviteUseCount, r.res.InviteMaxUses, r.res.InviteRedeemed)
+
+	refCode := strings.TrimSpace(r.in.ReferrerCode)
+	if refCode == "" {
+		r.res.InviteDetail = "no-referrer"
+		return
+	}
+	if r.res.InviteRedeemed {
+		r.log("邀请：本号已兑过邀请码，跳过兑换")
+		r.res.InviteDetail = "already-redeemed"
+		return
+	}
+	if strings.EqualFold(refCode, r.res.InviteCode) {
+		r.log("邀请：推荐码与自己的邀请码相同，跳过兑换")
+		r.res.InviteDetail = "same-code"
+		return
+	}
+	r.log("邀请：兑换推荐码 %s（推荐人 %s）", refCode, r.in.ReferrerEmail)
+	body := `{"code":` + jsArg(refCode) + `,"supportsRedemptionStatus":true}`
+	f := museFrame(r.p())
+	detail := ""
+	if v, err := f.evalMain(`async () => { try { const r = await fetch('/api/hatch/invite-code/redeem', {method:'POST', headers:{'Content-Type':'application/json'}, credentials:'include', body: ` + jsArg(body) + `}); return r.status + ' ' + (await r.text()).slice(0, 300); } catch (e) { return 'ERR ' + e; } }`); err != nil {
+		detail = "redeem err: " + err.Error()
+	} else {
+		detail = trimFields(v.Str())
+	}
+	r.log("邀请：兑换返回 %s", detail)
+	r.res.InviteDetail = detail
+	sleepCtx(ctx, 1500*time.Millisecond)
+	// 回读确认
+	if inv2 := r.readInvite(); inv2 != nil {
+		r.applyInvite(inv2)
+		if r.res.InviteRedeemed {
+			r.res.ReferredBy = r.in.ReferrerEmail
+			r.log("邀请：兑换成功（has_redeemed_invite_code=true），推荐人 %s 与本号各 +1B token", r.in.ReferrerEmail)
+		} else {
+			r.log("邀请：回读仍未显示已兑换（has_redeemed_invite_code=false）")
+		}
+	}
+	// 兑换后自己的邀请码可能被隐藏，再揭示一次保证导出有码。
+	if r.res.InviteCode == "" {
+		r.revealInvite()
+		sleepCtx(ctx, 800*time.Millisecond)
+		if inv3 := r.readInvite(); inv3 != nil {
+			r.applyInvite(inv3)
+		}
+	}
 }
 
 // dismissOIDCDeadPage 处理 Meta OIDC 回调错误页（auth.meta.com 的

@@ -304,15 +304,33 @@ func museCredentialString(r models.MuseRegistration) string {
 // museExportObject 构造单个 Muse 账号的导出对象（凭据 JSON 对象 / 数组元素）。
 func museExportObject(r models.MuseRegistration) map[string]any {
 	return map[string]any{
-		"email":      r.Email,
-		"platform":   "muse",
-		"first_name": r.First,
-		"last_name":  r.Last,
-		"birthday":   r.Birthday,
-		"code":       r.Code,
-		"country":    r.Country,
-		"status":     r.Status,
+		"email":            r.Email,
+		"platform":         "muse",
+		"first_name":       r.First,
+		"last_name":        r.Last,
+		"birthday":         r.Birthday,
+		"code":             r.Code,
+		"country":          r.Country,
+		"status":           r.Status,
+		"invite_code":      r.InviteCode,
+		"invite_link":      r.InviteLink,
+		"invite_max_uses":  r.InviteMaxUses,
+		"invite_use_count": r.InviteUseCount,
+		"invite_uses_left": inviteUsesLeft(r),
+		"invite_redeemed":  r.InviteRedeemed,
+		"referred_by":      r.ReferredBy,
 	}
+}
+
+// inviteUsesLeft 本号邀请码还剩多少名额（max_uses - 已用；上限未知时 0）。
+func inviteUsesLeft(r models.MuseRegistration) int {
+	if r.InviteMaxUses <= 0 {
+		return 0
+	}
+	if n := r.InviteMaxUses - r.InviteUseCount; n > 0 {
+		return n
+	}
+	return 0
 }
 
 // museSessionObject 构造 Muse 账号的浏览器会话导出对象（号池恢复登录态用）：
@@ -323,6 +341,10 @@ func museSessionObject(r models.MuseRegistration) map[string]any {
 		"email": r.Email, "platform": "muse",
 		"first_name": r.First, "last_name": r.Last, "birthday": r.Birthday,
 		"code": r.Code, "country": r.Country, "status": r.Status,
+		"invite_code": r.InviteCode, "invite_link": r.InviteLink,
+		"invite_max_uses": r.InviteMaxUses, "invite_use_count": r.InviteUseCount,
+		"invite_uses_left": inviteUsesLeft(r),
+		"invite_redeemed":  r.InviteRedeemed, "referred_by": r.ReferredBy,
 	}
 	if strings.TrimSpace(r.Session) != "" {
 		var sess map[string]any
