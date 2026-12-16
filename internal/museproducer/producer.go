@@ -527,6 +527,11 @@ func (p *Producer) run(id uint) {
 	}
 
 	p.appendLog(id, "开始 Muse 网页注册（出口 "+p.country()+"）")
+	// 全协议模式（需直连 + 渠道代理）：不走浏览器，net/http 直调注册接口。
+	protoMode := p.SettingOn("muse_proto") && direct
+	if protoMode {
+		p.appendLog(id, "Muse 全协议模式（不经浏览器，直连代理出口）")
+	}
 
 	// 注册邮箱：设置了 muse_mail_domain 就用随机前缀@域名，否则用账号自带邮箱。
 	regEmail := strings.TrimSpace(reg.Email)
@@ -584,7 +589,11 @@ func (p *Producer) run(id uint) {
 				p.db.Model(&models.MuseRegistration{}).Where("id = ?", id).Update("shot", png)
 			},
 		}
-		res, err = musereg.Register(runCtx, in)
+		if protoMode {
+			res, err = musereg.RegisterProto(runCtx, in)
+		} else {
+			res, err = musereg.Register(runCtx, in)
+		}
 		cancelRun()
 		retryable := errors.Is(err, musereg.ErrIPReused) ||
 			errors.Is(err, musereg.ErrProxyUnreachable) ||

@@ -515,3 +515,18 @@ Adobe 注册与 ChatGPT、Grok 完全隔离：独立数据表 `adobe_registratio
 - 21 个已注册号按「环式」补领（全部成功，均 `has_redeemed_invite_code=true`）：#46 码被 #45 与 #1 兑；#2←#1、#3←#2 … #46←#44；#40 补领时已是已兑状态（未用 #39 的码，故 `referred_by` 置空）；#45 已兑 #46。用满情况：#46 被兑 2 次（剩 1 名额）；#1..#37、#40、#42、#44 各被兑 1 次（各剩 2 名额）；#39 的 `AE4WBD` 与 #45 的 `80A3AL` 未被兑（各 3 名额，供后续新号优先选用）。
 
 **影响范围**：`internal/models`、`internal/musereg`、`internal/museproducer`、`internal/handlers`、README。
+
+### 2026-12-17 - Muse：全协议注册（muse_proto）初版
+
+**依据**：`MUSE_NETLOG` 抓包（成功轨迹 #55）确认注册链路全是 JSON 接口：`GET /`（datr）→ `POST /api/auth/native/restart {}`（下发 `hatch_native_auth_csrf/temp/device/state`；**CSRF = csrf cookie 的 `.` 前段**）→ `send-otp {contact_point,region}` → `confirm-otp {otp_code,remember_device,supports_muse_link_transparency,security_key_related_origins}`（返回 `tos.content_version`）→ `register-completion {date_of_birth,first_name,last_name,tos_content_version,remember_device}`（200 下发 `hatch_sess`/`__Host-hatch_one_tap`；403 `registrationBlocked`=拒）→ 跟 `GET /` 跳转判落地（`/access/disclosure|waitlist|verification`）→ `POST /api/hatch/accept-tos` → 轮询 `POST /api/auth/check` + `GET /api/session`（`assigned` 时下发 `hatch_vml`）→ 邀请接口。公共头：`X-Hatch-CSRF-Token`、`X-Hatch-Waterfall-Id`、`X-Hatch-Caa-Reg-Entry-Point: login_home`、`Origin: https://muse.ai`、`sec-fetch-site/mode/dest`、`sec-ch-*`（缺 Origin/sec-fetch 会 403 Forbidden）；页面 JS 写的 `wd`/`dpr`/`theme` 三个非鉴权 cookie 按抓包值补上；`login-options {}` 照做一次。
+
+**实现**：
+- `internal/musereg/proto.go`：`RegisterProto(ctx, in)`（net/http + 自建 `protoJar`：Set-Cookie 属性解析/Cookie 头/CSRF 提取/Cookie-Editor 导出）+ `getPageAbs` 手动跟跳转；流程同上，产出与浏览器版同构的 `Result`（含 `Session`、`AuthJSON`、`Invite*`、`Activated`）；错误语义：`ErrIPReused`、`ErrProxyUnreachable`、`RefusalError`（403→`registrationBlocked` 归 `signup_refused`/`signup_limited` 等）。
+- `internal/museproducer`：设置 `muse_proto=1`（需 `muse_direct=1`）时 `run()` 调 `RegisterProto`（否则浏览器版）；失败/重试/IP 查重逻辑复用。
+- `static/settings.html`：Muse 设置区加「全协议模式」开关。
+
+**验证（2026-12-17 01:45–02:00）**：`restart` 201 → `send-otp` 201（收到码）→ `confirm-otp` 200（拿到 `tos.content_version`）全部通过；`register-completion` 连续 9 次 403 `registrationBlocked`（出口 KDDI/SoftBank/QTnet/DOCOMO/楽天），**同时间段浏览器模式 2/2 也被拒**（`can't create a new account`）→ 属凌晨风控高发时段，不能据此判定协议版更差；「建号成功 → 落地 → accept-tos → 激活 → 邀请」路径待成功注册后验证。
+
+**备注/风险**：协议版缺真实 Chrome 的 TLS/HTTP2 指纹与页面 JS/埋点（`caa-events`/`falco`），若低峰期实测拒率明显高于浏览器，可再加 uTLS 指纹或补埋点；默认 `muse_proto=0`（浏览器为主），开关在设置页。
+
+**影响范围**：`internal/musereg/proto.go`、`internal/museproducer/producer.go`、`static/settings.html`、README。

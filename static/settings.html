@@ -261,6 +261,11 @@
           <span class="switch-ui"></span>
           <span class="switch-label">直连模式（不经过 Shifter，出口用「渠道代理 → Muse」）</span>
         </label>
+        <label class="switch-row">
+          <input id="set-muse-proto" type="checkbox">
+          <span class="switch-ui"></span>
+          <span class="switch-label">全协议模式（不走浏览器，直接调接口；需先开直连模式）</span>
+        </label>
         <div class="field">
           <span class="field-hint">走 Shifter 时出口是 Shifter 的共享香港 IP，浏览器里配的住宅代理不起作用；直连模式下住宅代理才是 Meta 真正看到的出口。未启用 Muse 渠道代理时会自动回退 Shifter。出口 IP 会查重，一个出口只建一个号。</span>
         </div>
@@ -331,6 +336,7 @@ async function loadSettings() {
   document.getElementById('set-muse-bitbrowser-api').value = d.muse_bitbrowser_api || '';
   document.getElementById('set-muse-headless').checked = d.muse_headless === '1';
   document.getElementById('set-muse-direct').checked = d.muse_direct === '1';
+  document.getElementById('set-muse-proto').checked = d.muse_proto === '1';
 }
 
 async function saveCaptcha() {
@@ -368,7 +374,8 @@ async function saveSettings() {
     muse_country: document.getElementById('set-muse-country').value.trim(),
     muse_bitbrowser_api: document.getElementById('set-muse-bitbrowser-api').value.trim(),
     muse_headless: document.getElementById('set-muse-headless').checked ? '1' : '0',
-    muse_direct: document.getElementById('set-muse-direct').checked ? '1' : '0',
+  muse_direct: document.getElementById('set-muse-direct').checked ? '1' : '0',
+  muse_proto: document.getElementById('set-muse-proto').checked ? '1' : '0',
   };
   const r = await api('/api/settings', {
     method: 'PUT',
