@@ -53,6 +53,7 @@ function rowHtml(x) {
         </button>
         <button class="icon-btn" title="导出账号 JSON" ${canDownload ? '' : 'disabled'} onclick="downloadMuse(${x.id}, 'json')" style="font-size:10px;font-weight:700">JSON</button>
         <button class="icon-btn" title="导出账号数组" ${canDownload ? '' : 'disabled'} onclick="downloadMuse(${x.id}, 'array')" style="font-size:10px;font-weight:700">数组</button>
+        <button class="icon-btn" title="导出 Cookie 会话（号池恢复登录态用）" ${canDownload ? '' : 'disabled'} onclick="downloadMuse(${x.id}, 'web')" style="font-size:10px;font-weight:700">Cookie</button>
         <button class="icon-btn danger" title="删除" onclick="del(${x.id})">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2m2 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M10 11v6M14 11v6"/></svg>
         </button>
@@ -123,7 +124,7 @@ function syncBatchBar() {
   all.checked = ids.length > 0 && ids.every(id => museSelected.has(id));
 }
 
-/* ===== 导出账号（string TXT / json 对象 / array 批量数组；导出即出库） ===== */
+/* ===== 导出账号（string TXT / json 对象 / array 批量数组 / web Cookie 会话；导出即出库） ===== */
 async function downloadMuse(id, format) {
   await downloadByIds([id], format);
 }
@@ -150,7 +151,8 @@ async function downloadByIds(ids, format, unshippedOnly) {
   const disposition = r.headers.get('Content-Disposition') || '';
   const match = disposition.match(/filename="?([^";]+)"?/i);
   const fallback = format === 'array' ? 'muse_accounts_array.json'
-    : format === 'json' ? 'muse_accounts.json' : 'muse_accounts.txt';
+    : format === 'json' ? 'muse_accounts.json'
+    : format === 'web' ? 'muse_sessions.json' : 'muse_accounts.txt';
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = match ? match[1] : fallback;

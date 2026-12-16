@@ -641,6 +641,12 @@ func (p *Producer) run(id uint) {
 		"page_text": prodcore.Truncate(res.PageText, 255),
 		"auth_data": string(authBytes),
 	}
+	// 浏览器会话快照（cookies / cookie_header / UA / 时区 / 屏幕）：号池恢复登录态用。
+	if len(res.Session) > 0 {
+		if sb, serr := json.MarshalIndent(res.Session, "", " "); serr == nil {
+			fields["session"] = string(sb)
+		}
+	}
 
 	switch res.Landing {
 	case "ready", "waitlist":
@@ -665,6 +671,14 @@ func (p *Producer) run(id uint) {
 		// 资料已落库，先把状态标成 register_failed 并写清原因，人工可据此跟进。
 		note := fmt.Sprintf("账号已创建但 Meta 要求确认真人（challenge）: %s", res.PageText)
 		p.appendLog(id, "落地判定 challenge：账号已创建但需 Meta 确认真人，按待处理记录")
+		fields["status"] = "register_failed"
+		fields["note"] = prodcore.Truncate(note, 500)
+		p.db.Model(&models.MuseRegistration{}).Where("id = ?", id).Updates(fields)
+	case "unactivated":
+		// 账号已创建，但工作区没激活/验收没过（auth/check 非 200 ok:true，或 /api/session 不是
+		// status:"assigned"）。这种号导进号池会被判 activation 无效，不能算注册成功。
+		note := fmt.Sprintf("账号已创建但工作区未激活（未通过 auth/check + /api/session 验收）: %s", res.ActivationDetail)
+		p.appendLog(id, "工作区未激活/验收未通过，按失败记录（不导出，可重试）")
 		fields["status"] = "register_failed"
 		fields["note"] = prodcore.Truncate(note, 500)
 		p.db.Model(&models.MuseRegistration{}).Where("id = ?", id).Updates(fields)
@@ -834,7 +848,8 @@ func (s exitIPStore) Record(rec musereg.ExitIP) error {
 	return s.db.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error
 }
 
-// noteRefusal 记录一次风控拒绝；连续到阈值就停掉本次生产。
+// noteRefusal 记录一次风控拒绝；连续到阈值就停掉「补新任务」，让正在跑的任务自然完成。
+// 注意：不改用 StopAll——那会把并发中的其它任务中途掐断，留下半成品/误报超时。
 func (p *Producer) noteRefusal(id uint) {
 	p.mu.Lock()
 	p.refusalStreak++
@@ -844,9 +859,9 @@ func (p *Producer) noteRefusal(id uint) {
 		return
 	}
 	p.appendLog(id, fmt.Sprintf(
-		"连续 %d 个账号被风控拒绝，停止本次生产（继续打只会把出口 IP 全部烧掉；请换 IP / 换邮箱域名 / 冷却后再试）",
+		"连续 %d 个账号被风控拒绝，停止补新任务（在跑的照常完成；请换 IP / 换邮箱域名 / 冷却后再试）",
 		streak))
-	p.StopAll()
+	p.endTopUp()
 }
 
 // resetRefusal 成功或普通失败后清零连续拒绝计数。

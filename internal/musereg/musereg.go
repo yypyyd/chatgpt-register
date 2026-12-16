@@ -62,8 +62,16 @@ type Result struct {
 	ExitCity string
 	ExitOrg  string
 	// Mode 运行模式：shifter / direct。
-	Mode     string
+	Mode string
+	// Session 是浏览器会话快照（cookies / cookie_header / user_agent / 时区/屏幕/语言），
+	// 供号池恢复登录态；Shifter 模式下 cookie 属 Shifter 域（mode 字段标明），复用价值有限。
+	Session  map[string]any
 	AuthJSON map[string]any
+	// Activated 工作区是否已激活并通过验收：
+	//   POST /api/auth/check → 200 且 ok:true；GET /api/session → 200 且 status:"assigned"。
+	Activated bool
+	// ActivationDetail 激活验收的接口返回摘要（失败时用于归因；成功时含 vm_id）。
+	ActivationDetail string
 }
 
 const (

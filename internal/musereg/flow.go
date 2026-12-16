@@ -177,8 +177,11 @@ func (r *runner) run(ctx context.Context) (*Result, error) {
 	res.First, res.Last = r.identity.First, r.identity.Last
 	res.Birthday = r.identity.Birthday()
 	codeConfirmRetries := 0
+	silentCodeRetries := 0
 	for step := 0; step < 4; step++ {
-		pf, pferr := r.waitFrame(ctx, profileJS, "profile-form", 120*time.Second)
+		// 老账号重登：验证码后可能先空白/加载工作区数分钟才进应用（实测补激活要 5~6 分钟），
+		// 这里给 5 分钟窗口，避免把真实加载误判成「profile-form 超时」。
+		pf, pferr := r.waitFrame(ctx, profileJS, "profile-form", 300*time.Second)
 		// 验证码 Confirm 可能被 Meta 瞬时拒绝：页面红字 "We couldn't complete that request.
 		// Try again."，此时仍停在验证码页。重新点一次 Confirm（最多 2 次），不丢当前会话。
 		if pf == nil && errors.Is(pferr, ErrRequestTransient) && codeConfirmRetries < 2 {
@@ -187,6 +190,24 @@ func (r *runner) run(ctx context.Context) (*Result, error) {
 			clickButtonInFrame(cf, "Confirm|确认", false)
 			step--
 			continue
+		}
+		// 验证码页停留过久（无报错、无跳转）：重新点一次 Confirm（最多 1 次）。
+		if pf == nil && pferr == nil && silentCodeRetries < 1 {
+			if cur := museFrame(r.p()); cur != nil && cur.evalBool(codeJS) {
+				silentCodeRetries++
+				r.log("验证码页停留过久（无报错/无跳转），重新点 Confirm（第 %d 次重试）", silentCodeRetries)
+				clickButtonInFrame(cur, "Confirm|确认", false)
+				step--
+				continue
+			}
+		}
+		if pf == nil {
+			// 老邮箱验证码后会先出「Continue with your Meta Account」选择页；waitFrame 已自动点
+			// Continue 并提前返回。若此时已在落地页/登录页，就没有资料页可填，交给落地判定。
+			if st, _ := r.classifyNow(); st == "ready" || st == "waitlist" || st == "challenge" || st == "refused" || st == "login" {
+				r.log("跳过资料页（无资料表单），已到页面: %s", st)
+				break
+			}
 		}
 		if pf == nil {
 			shot(r.in, r.page, "reg_fail_profile_wait")
@@ -285,6 +306,21 @@ func (r *runner) run(ctx context.Context) (*Result, error) {
 	if state == "ready" && !r.in.DryRun {
 		state, txt = r.advanceDisclosure(ctx, txt)
 	}
+	// 首次工作区激活 + 验收（必须在注册时的同一个浏览器 + 出口 IP 下做；换 IP 重登可能要求年龄验证）：
+	// 走完引导流程触发工作区 VM 分配，并验收两个接口：
+	//   POST /api/auth/check → 200 且 ok:true；GET /api/session → 200 且 status:"assigned"。
+	// 任一不满足都算废号（导出的 Cookie 在号池会被判 activation 无效），按失败记录。
+	if state == "ready" && !r.in.DryRun {
+		if ok, detail := r.activateWorkspace(ctx); ok {
+			res.Activated = true
+			res.ActivationDetail = detail
+		} else {
+			res.Activated = false
+			res.ActivationDetail = detail
+			state = "unactivated"
+			txt = detail
+		}
+	}
 	r.log("落地判定: %s | 文字: %.120s", state, txt)
 	if state == "challenge" {
 		full := trimFields(txt)
@@ -307,7 +343,339 @@ func (r *runner) run(ctx context.Context) (*Result, error) {
 		"exit_ip": res.ExitIP, "exit_city": res.ExitCity, "exit_org": res.ExitOrg,
 		"ts": time.Now().Format("2006-01-02 15:04:05"),
 	}
+	// 11. 采集浏览器会话（全量 cookie / Cookie 头 / UA / 时区 / 屏幕 / 语言），
+	// 供号池恢复登录态；采集失败不影响注册结果。
+	if !r.in.DryRun {
+		r.captureSession()
+	}
 	return res, nil
+}
+
+// captureSession 在落地（点完 Continue、激活完成）后抓取浏览器会话：
+// 只保留 muse.ai / .muse.ai 域的 Cookie（CDP Network.getAllCookies，含 httpOnly）、Cookie 请求头、
+// User-Agent、时区/屏幕/语言。第三方像素域名（twitter/linkedin/facebook… 的 datr、__cf_bm 等）
+// 不导出，避免污染 cookie_header。
+// 直连模式下 cookie 属 muse.ai 真域，配合同出口 IP + UA 可在浏览器里恢复登录态；
+// Shifter 模式下 cookie 属 Shifter 域，仅供留档（mode 字段标明）。
+func (r *runner) captureSession() {
+	session := map[string]any{
+		"platform":    "muse",
+		"email":       r.in.Email,
+		"mode":        r.mode(),
+		"country":     r.in.Country,
+		"exit_ip":     r.res.ExitIP,
+		"exit_city":   r.res.ExitCity,
+		"exit_org":    r.res.ExitOrg,
+		"activated":   r.res.Activated,
+		"captured_at": time.Now().UTC().Format(time.RFC3339),
+	}
+	if r.res.ActivationDetail != "" {
+		session["activation"] = r.res.ActivationDetail
+	}
+	// 1) 全量 cookie（含 httpOnly）：NetworkGetAllCookies 一次拿全，避免按 URL 漏子域。
+	all, err := proto.NetworkGetAllCookies{}.Call(r.p().Timeout(15 * time.Second))
+	if err != nil {
+		r.log("采集 cookie 失败: %v", err)
+	} else {
+		list := make([]map[string]any, 0, len(all.Cookies))
+		parts := make([]string, 0, len(all.Cookies))
+		have := map[string]bool{}
+		for _, c := range all.Cookies {
+			if !museCookieDomain(c.Domain) {
+				continue
+			}
+			// 输出 Cookie-Editor / EditThisCookie 兼容格式（号池直接导入）：
+			// domain/expirationDate/hostOnly/httpOnly/name/path/sameSite/secure/session/storeId/value。
+			list = append(list, cookieEditorEntry(c))
+			have[c.Name] = true
+			if strings.TrimSpace(c.Name) != "" {
+				parts = append(parts, c.Name+"="+c.Value)
+			}
+		}
+		session["cookies"] = list
+		session["cookie_header"] = strings.Join(parts, "; ")
+		// 号池恢复登录态必需的 muse.ai 关键 cookie（缺了提前告警，避免出废号）。
+		missing := make([]string, 0, 5)
+		for _, n := range []string{"hatch_sess", "__Host-hatch_one_tap", "hatch_native_auth_device", "hatch_vml", "datr"} {
+			if !have[n] {
+				missing = append(missing, n)
+			}
+		}
+		if len(missing) > 0 {
+			r.log("WARN 采集到的 muse.ai cookie 缺少关键项: %v（共 %d 个）", missing, len(list))
+		}
+		r.log("已采集会话 cookie %d 个（仅 muse.ai/.muse.ai 域，%s 模式）", len(list), r.mode())
+	}
+	// 2) UA / 时区 / 屏幕 / 语言：顶层页面求值（与浏览器真实指纹一致）。
+	if res, serr := r.p().Eval(`() => JSON.stringify({
+		user_agent: navigator.userAgent,
+		platform: navigator.platform,
+		languages: navigator.languages,
+		timezone: (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone } catch (_) { return '' } })(),
+		screen: { width: screen.width, height: screen.height },
+		viewport: { width: innerWidth, height: innerHeight },
+		dpr: devicePixelRatio,
+	})`); serr == nil {
+		var fp map[string]any
+		if json.Unmarshal([]byte(res.Value.Str()), &fp) == nil {
+			session["fingerprint"] = fp
+			if ua, _ := fp["user_agent"].(string); ua != "" {
+				session["user_agent"] = ua
+			}
+		}
+	}
+	r.res.Session = session
+}
+
+// cookieEditorEntry 把 CDP NetworkCookie 转成 Cookie-Editor / EditThisCookie 的导出格式。
+// - hostOnly：CDP 以 "." 开头表示域 cookie，否则是 host-only；
+// - sameSite：CDP 的 Strict/Lax/None 映射为 Cookie-Editor 的 strict/lax/no_restriction（未设置 null）；
+// - session：无过期时间（Expires<=0）为会话 cookie，输出 session=true 且不带 expirationDate；
+// - storeId：Cookie-Editor 保留字段，固定 null。
+func cookieEditorEntry(c *proto.NetworkCookie) map[string]any {
+	hostOnly := !strings.HasPrefix(c.Domain, ".")
+	var sameSite any
+	switch strings.ToLower(string(c.SameSite)) {
+	case "strict":
+		sameSite = "strict"
+	case "lax":
+		sameSite = "lax"
+	case "none":
+		sameSite = "no_restriction"
+	default:
+		sameSite = nil
+	}
+	session := c.Expires <= 0
+	entry := map[string]any{
+		"domain":   c.Domain,
+		"hostOnly": hostOnly,
+		"httpOnly": c.HTTPOnly,
+		"name":     c.Name,
+		"path":     c.Path,
+		"sameSite": sameSite,
+		"secure":   c.Secure,
+		"session":  session,
+		"storeId":  nil,
+		"value":    c.Value,
+	}
+	if !session {
+		entry["expirationDate"] = c.Expires
+	}
+	return entry
+}
+
+// museCookieDomain 只保留 muse.ai / .muse.ai 域的 cookie。号池恢复登录态只需要这些；
+// 第三方像素域（twitter/linkedin/facebook…）的 datr / __cf_bm 等不导出，避免污染 cookie_header。
+func museCookieDomain(domain string) bool {
+	d := strings.ToLower(strings.TrimSpace(domain))
+	return d == "muse.ai" || d == ".muse.ai"
+}
+
+// activationTimeout 等待工作区激活（云端 VM 分配）的最长时间：页面提示 "may take a few minutes"，
+// 实测旧号补激活（重新登录后等 VM 就绪）要 5~6 分钟，留足余量设 10 分钟。
+const activationTimeout = 10 * time.Minute
+
+// workspaceProbe 是工作区激活验收的接口探测结果。
+type workspaceProbe struct {
+	CheckStatus   int
+	CheckOK       bool
+	SessionStatus string
+	VMID          string
+	Raw           string
+}
+
+// probeWorkspace 在 muse 页面上下文里调两个验收接口：
+//
+//	POST /api/auth/check → 200 且 ok:true（否则 403 hatchAdmissionInvalidated）
+//	GET  /api/session    → 200 且 status:"assigned"（未激活时 status:"none"，无 vm_id）
+//
+// 在 muse frame 主世界执行（直连=顶层 muse.ai；Shifter=frame 经 Shifter 转发）。
+func (r *runner) probeWorkspace() workspaceProbe {
+	out := workspaceProbe{}
+	f := museFrame(r.p())
+	if f == nil {
+		out.Raw = "no muse frame"
+		return out
+	}
+	v, err := f.evalMain(`async () => {
+		const o = {};
+		try {
+			const r1 = await fetch('/api/auth/check', {method: 'POST', headers: {'content-type': 'application/json'}, body: '{}', credentials: 'include'});
+			o.checkStatus = r1.status;
+			// 注意：不截断再解析——激活后 /api/session 响应有 1KB+（含 vms 数组、vm_id、endpoint_url），
+			// 截断会变成非法 JSON，导致 status:"assigned" 识别不到。
+			o.checkBody = (await r1.text()).slice(0, 8000);
+		} catch (e) { o.checkErr = String(e); }
+		try {
+			const r2 = await fetch('/api/session', {credentials: 'include'});
+			o.sessionStatus = r2.status;
+			o.sessionBody = (await r2.text()).slice(0, 8000);
+		} catch (e) { o.sessionErr = String(e); }
+		return JSON.stringify(o);
+	}`)
+	if err != nil {
+		out.Raw = "probe err: " + err.Error()
+		return out
+	}
+	var raw struct {
+		CheckStatus   int    `json:"checkStatus"`
+		CheckBody     string `json:"checkBody"`
+		SessionStatus int    `json:"sessionStatus"`
+		SessionBody   string `json:"sessionBody"`
+		CheckErr      string `json:"checkErr"`
+		SessionErr    string `json:"sessionErr"`
+	}
+	if err := json.Unmarshal([]byte(v.Str()), &raw); err != nil {
+		out.Raw = "parse err: " + trimFields(v.Str())
+		return out
+	}
+	out.CheckStatus = raw.CheckStatus
+	var chk map[string]any
+	if json.Unmarshal([]byte(raw.CheckBody), &chk) == nil {
+		if b, ok := chk["ok"].(bool); ok {
+			out.CheckOK = b
+		}
+	}
+	var sess map[string]any
+	if json.Unmarshal([]byte(raw.SessionBody), &sess) == nil {
+		if s, _ := sess["status"].(string); s != "" {
+			out.SessionStatus = s
+		}
+		for _, k := range []string{"vm_id", "vmId", "vm"} {
+			if vm, _ := sess[k].(string); vm != "" {
+				out.VMID = vm
+				break
+			}
+		}
+	}
+	short := func(s string, n int) string {
+		s = trimFields(s)
+		if len([]rune(s)) > n {
+			s = string([]rune(s)[:n]) + "…"
+		}
+		return s
+	}
+	out.Raw = fmt.Sprintf("auth/check=%d ok=%v body=%s | session=%d status=%s vm=%s",
+		raw.CheckStatus, out.CheckOK, short(raw.CheckBody, 120), raw.SessionStatus, out.SessionStatus, out.VMID)
+	return out
+}
+
+// stepOnboarding 在 Muse 首次引导流程里推进一步：
+//   - 有空的单行输入（起名/称呼）就填 first name；
+//   - 有推进/跳过类按钮（Continue / Get started / Next / Skip / Not now…）就点一个；
+//
+// 不点授权 / 连接第三方 / 支付类按钮。
+func (r *runner) stepOnboarding(ctx context.Context, f *frameRef) {
+	filled := f.evalBool(`((name) => {
+		const vis = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+		const ins = [...document.querySelectorAll('input[type="text"], input:not([type]), textarea')]
+			.filter(e => vis(e) && !e.value && !/search|email|code/i.test((e.getAttribute('aria-label') || '') + ' ' + (e.placeholder || '') + ' ' + (e.name || '')));
+		if (!ins.length) return false;
+		const el = ins[0];
+		el.focus();
+		const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+		const setter = Object.getOwnPropertyDescriptor(proto, 'value').set;
+		setter.call(el, name);
+		el.dispatchEvent(new Event('input', {bubbles: true}));
+		el.dispatchEvent(new Event('change', {bubbles: true}));
+		return true;
+	})(` + jsArg(r.identity.First) + `)`)
+	if filled {
+		r.log("引导：已填名字输入框（%s）", r.identity.First)
+		sleepCtx(ctx, 800*time.Millisecond)
+	}
+	for _, label := range []string{"Continue", "Get started", "Next", "Done", "Start", "Skip", "Not now", "Maybe later"} {
+		if clickButtonInFrame(f, label, true) {
+			r.log("引导：点了按钮「%s」", label)
+			sleepCtx(ctx, 1500*time.Millisecond)
+			return
+		}
+	}
+}
+
+// activateWorkspace 走完首次激活/引导流程并验收工作区（必须在注册时的同一浏览器 + 出口 IP 下）：
+//
+//	POST /api/auth/check → 200 且 ok:true
+//	GET  /api/session    → 200 且 status:"assigned"（已拿到 vm_id）
+//
+// 成功返回 (true, 接口摘要)；超时/掉到年龄验证或等候名单返回 (false, 原因)。
+func (r *runner) activateWorkspace(ctx context.Context) (bool, string) {
+	deadline := time.Now().Add(activationTimeout)
+	lastLog := time.Time{}
+	var last workspaceProbe
+	for time.Now().Before(deadline) && ctx.Err() == nil {
+		f := museFrame(r.p())
+		if f != nil {
+			low := strings.ToLower(frameBodyText(f))
+			// 掉到年龄验证/真人确认/等候名单/登录页：激活不可能完成，立刻返回失败原因。
+			switch {
+			case strings.Contains(low, "confirm your age") || strings.Contains(low, "confirm that you're human"):
+				r.log("激活过程中出现验证挑战（年龄/真人确认），放弃激活")
+				return false, "验证挑战: " + trimFields(frameBodyText(f))
+			case strings.Contains(low, "join the waitlist") || strings.Contains(low, "isn't available in your country"):
+				r.log("激活过程中出现等候名单，放弃激活")
+				return false, "waitlist: " + trimFields(frameBodyText(f))
+			}
+			r.stepOnboarding(ctx, f)
+		}
+		p := r.probeWorkspace()
+		last = p
+		if p.CheckStatus == 200 && p.CheckOK && p.SessionStatus == "assigned" {
+			r.log("工作区激活验收通过：auth/check 200 ok=true；session status=assigned vm=%s", p.VMID)
+			return true, p.Raw
+		}
+		if time.Since(lastLog) > 10*time.Second {
+			lastLog = time.Now()
+			t := ""
+			if f != nil {
+				t = trimFields(frameBodyText(f))
+			}
+			r.log("等待工作区激活… 页面=%.80s | auth/check=%d ok=%v session=%s",
+				t, p.CheckStatus, p.CheckOK, p.SessionStatus)
+		}
+		sleepCtx(ctx, 3*time.Second)
+	}
+	if ctx.Err() != nil {
+		r.log("工作区激活被取消/中断: %s", last.Raw)
+		return false, last.Raw
+	}
+	r.log("工作区激活超时（%v）: %s", activationTimeout, last.Raw)
+	return false, last.Raw
+}
+
+// dismissOIDCDeadPage 处理 Meta OIDC 回调错误页（auth.meta.com 的
+// "Sorry, something went wrong..."）：
+//   - Shifter 模式：点顶栏「后退」；
+//   - 直连模式：没有 Shifter 顶栏，点错误页里的 "Go Back" 链接/按钮。
+//
+// 返回 true 表示已点（调用方稍等后继续循环）。
+func (r *runner) dismissOIDCDeadPage(ctx context.Context) bool {
+	cb := findFrameByURL(r.p(), "auth.meta.com")
+	if cb == nil {
+		return false
+	}
+	low := strings.ToLower(frameBodyText(cb))
+	if !strings.Contains(low, "something went wrong") && !strings.Contains(low, "sorry") {
+		return false
+	}
+	r.log("命中 OIDC 回调错误页 -> 点返回")
+	if clickBack(r.p()) {
+		sleepCtx(ctx, 5*time.Second)
+		return true
+	}
+	// 直连模式：错误页在自己的 iframe 里，点页面上的 Go Back。
+	if cb.evalBool(`(() => {
+		const vis = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+		const go = [...document.querySelectorAll('a,button,[role="button"]')]
+			.find(e => vis(e) && /^(go back|返回|返回上一页)$/i.test((e.innerText || '').trim()));
+		if (!go) return false;
+		go.click();
+		return true;
+	})()`) {
+		sleepCtx(ctx, 5*time.Second)
+		return true
+	}
+	return false
 }
 
 // waitFrame 等某个 JS 探针连续两次命中（对应 wait_frame）。
@@ -325,11 +693,43 @@ func (r *runner) waitFrame(ctx context.Context, js, label string, timeout time.D
 		// 页面红字 "We couldn't complete that request. Try again."：请求未完成（非硬拒），
 		// 立刻返回可重试错误，交给 producer 换出口重试，不空等。
 		if cur := museFrame(r.p()); cur != nil {
-			if low := strings.ToLower(frameBodyText(cur)); strings.Contains(low, "couldn't complete that request") ||
-				strings.Contains(low, "couldn’t complete that request") ||
-				strings.Contains(low, "couldn't complete this request") {
-				r.log("等待 %s 时页面提示请求未完成（couldn't complete that request）", label)
-				return nil, fmt.Errorf("%w: couldn't complete that request", ErrRequestTransient)
+			low := strings.ToLower(frameBodyText(cur))
+			// 线上实测的三种红字提示（都不是硬拒；可原地重点 Confirm / 换出口重试）：
+			//   "We couldn't complete that request. Try again."（验证码/资料提交瞬时失败）
+			//   "We couldn't complete your login. Try again."  （验证码确认失败，页面仍停在验证码页）
+			//   "Check what you entered and try again."        （验证码不对）
+			hit := ""
+			switch {
+			case strings.Contains(low, "couldn't complete that request") || strings.Contains(low, "couldn’t complete that request") ||
+				strings.Contains(low, "couldn't complete this request"):
+				hit = "couldn't complete that request"
+			case strings.Contains(low, "couldn't complete your login") || strings.Contains(low, "couldn’t complete your login"):
+				hit = "couldn't complete your login"
+			case strings.Contains(low, "check what you entered and try again"):
+				hit = "check what you entered and try again"
+			}
+			if hit != "" {
+				r.log("等待 %s 时页面提示：%s", label, hit)
+				return nil, fmt.Errorf("%w: %s", ErrRequestTransient, hit)
+			}
+		}
+		// 资料等待阶段可能出现的两种「非资料页」：
+		//  1) 老邮箱（已有 Meta 账号）验证码后会先出「Continue with your Meta Account」选择页，
+		//     自动点 Continue 用已有账号；
+		//  2) 点完 Continue 后 Meta 可能先跳 OIDC 错误页，像落地阶段那样点返回。
+		// 若因此直接到了落地页（disclosure/waitlist/年龄验证/登录页），提前返回交给落地判定。
+		if label == "profile-form" {
+			if r.clickContinueWithMeta(ctx) {
+				r.log("资料等待期间出现「Continue with your Meta Account」，点 Continue 用已有账号")
+				sleepCtx(ctx, 2*time.Second)
+				continue
+			}
+			if r.dismissOIDCDeadPage(ctx) {
+				continue
+			}
+			if st, _ := r.classifyNow(); st == "ready" || st == "waitlist" || st == "challenge" || st == "refused" || st == "login" {
+				r.log("资料等待期间已到页面: %s（无资料表单）", st)
+				return nil, nil
 			}
 		}
 		// 流程中段（邮箱/验证码可能已提交）遇到代理网络错误页：在同一个浏览器里重载恢复，
@@ -558,6 +958,17 @@ func (r *runner) fillEmailUntilReady(ctx context.Context, f *frameRef) bool {
 			r.log("第%d轮：输入没成功", round+1)
 			sleepCtx(ctx, 1500*time.Millisecond)
 			continue
+		}
+		// 直连键盘输入后 Continue 仍不可用：用 native setter 清空再填 + input/change 事件兜底一次
+		// （极少数情况下键盘事件没把值同步进 React 受控状态，按钮一直 disabled）。
+		if r.direct() && round < 2 {
+			sleepCtx(ctx, 500*time.Millisecond)
+			if continueDisabled(f) {
+				setInputValue(f, emailInputSel, "")
+				sleepCtx(ctx, 150*time.Millisecond)
+				setInputValue(f, emailInputSel, r.in.Email)
+				sleepCtx(ctx, 300*time.Millisecond)
+			}
 		}
 		ready := false
 		for i := 0; i < 15; i++ {
@@ -1103,13 +1514,9 @@ func (r *runner) ensureLanded(ctx context.Context, timeout time.Duration) bool {
 		if cb := findFrameByURL(r.p(), "auth.meta.com"); cb != nil {
 			txt := strings.ToLower(frameBodyText(cb))
 			if strings.Contains(txt, "something went wrong") || strings.Contains(txt, "sorry") {
-				if backs < 2 {
-					r.log("检测到 OIDC 回调死页面 -> 点返回")
-					if clickBack(r.p()) {
-						backs++
-						sleepCtx(ctx, 6*time.Second)
-						continue
-					}
+				if backs < 2 && r.dismissOIDCDeadPage(ctx) {
+					backs++
+					continue
 				}
 			} else {
 				r.log("OIDC 回调页还在加载，等待")
@@ -1431,7 +1838,12 @@ func classifyLanding(frameURL, body string) (string, string) {
 		return "waitlist", txt
 	case strings.Contains(frameURL, "access/disclosure"),
 		strings.Contains(low, "get started with muse"),
-		strings.Contains(low, "开始使用 muse"), strings.Contains(low, "開始使用 muse"):
+		strings.Contains(low, "开始使用 muse"), strings.Contains(low, "開始使用 muse"),
+		// 老账号重登后验证码直接进 Muse 应用（聊天/工作区界面），也算 ready——
+		// 工作区是否已激活由后面的 activateWorkspace 用 auth/check + /api/session 验收。
+		strings.Contains(low, "open chat and side chats"),
+		strings.Contains(low, "show in library"),
+		(strings.Contains(low, "personal agent") && strings.Contains(low, "hey ")):
 		return "ready", txt
 	case strings.Contains(low, "log in or create an account"),
 		strings.Contains(low, "mobile number or email"),

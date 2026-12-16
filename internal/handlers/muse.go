@@ -172,11 +172,13 @@ func (h *Handler) MuseShot(c *gin.Context) {
 
 // MuseDownload 导出选中 Muse 账号的注册凭据（邮箱 + 姓名 + 生日 + 验证码），
 // 仅对已注册的记录开放。
-// 请求体：{ "ids": [1,2,3], "format": "string|json|array", "unshipped_only": false }。
+// 请求体：{ "ids": [1,2,3], "format": "string|json|array|web", "unshipped_only": false }。
 // unshipped_only=true 时忽略 ids，导出全部已注册且未出库的账号。
 //   - string：每行 `email|first|last|birthday|code|country`（单账号 .txt，多账号 .zip）
 //   - json  ：单个 Muse 账号的凭据 JSON 对象（单账号 .json，多账号 .zip）
 //   - array ：多个 Muse 账号批量的凭据数组，始终单个 .json 文件
+//   - web   ：浏览器会话快照（cookies / cookie_header / user_agent / 指纹 / 出口 / mode），
+//     号池恢复登录态用（单账号 .session.json，多账号 .zip）
 func (h *Handler) MuseDownload(c *gin.Context) {
 	var in struct {
 		IDs           []uint `json:"ids"`
@@ -194,7 +196,7 @@ func (h *Handler) MuseDownload(c *gin.Context) {
 	if in.Format == "" {
 		in.Format = "string"
 	}
-	if in.Format != "string" && in.Format != "json" && in.Format != "array" {
+	if in.Format != "string" && in.Format != "json" && in.Format != "array" && in.Format != "web" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "不支持的导出格式"})
 		return
 	}
@@ -256,6 +258,18 @@ func (h *Handler) MuseDownload(c *gin.Context) {
 		out, _ := json.MarshalIndent(arr, "", "  ")
 		c.Header("Content-Disposition", `attachment; filename="muse_accounts_array_`+stamp+`.json"`)
 		c.Data(http.StatusOK, "application/json; charset=utf-8", out)
+	case "web":
+		// 浏览器会话导出（号池恢复登录态用）：cookies / cookie_header / user_agent / 指纹 / 出口信息。
+		if len(regs) == 1 {
+			out, _ := json.MarshalIndent(museSessionObject(regs[0]), "", "  ")
+			c.Header("Content-Disposition", `attachment; filename="muse-`+safeFileName(regs[0].Email)+`.session.json"`)
+			c.Data(http.StatusOK, "application/json; charset=utf-8", out)
+			return
+		}
+		h.museZipEntries(c, "muse_sessions_"+stamp+".zip", regs, func(r models.MuseRegistration) (string, []byte) {
+			out, _ := json.MarshalIndent(museSessionObject(r), "", "  ")
+			return "muse-" + safeFileName(r.Email) + ".session.json", out
+		})
 	}
 }
 
@@ -299,4 +313,108 @@ func museExportObject(r models.MuseRegistration) map[string]any {
 		"country":    r.Country,
 		"status":     r.Status,
 	}
+}
+
+// museSessionObject 构造 Muse 账号的浏览器会话导出对象（号池恢复登录态用）：
+// cookies / cookie_header / user_agent / 指纹（时区、屏幕、语言）/ 出口 IP / mode / captured_at。
+// Session 列为空（旧记录或采集失败）时 cookies 输出空数组，其余字段仍保留。
+func museSessionObject(r models.MuseRegistration) map[string]any {
+	out := map[string]any{
+		"email": r.Email, "platform": "muse",
+		"first_name": r.First, "last_name": r.Last, "birthday": r.Birthday,
+		"code": r.Code, "country": r.Country, "status": r.Status,
+	}
+	if strings.TrimSpace(r.Session) != "" {
+		var sess map[string]any
+		if json.Unmarshal([]byte(r.Session), &sess) == nil {
+			for k, v := range sess {
+				if k == "email" || k == "platform" {
+					continue
+				}
+				out[k] = v
+			}
+		}
+	}
+	if raw, ok := out["cookies"].([]any); ok {
+		cks := filterMuseCookies(normalizeSessionCookies(raw))
+		out["cookies"] = cks
+		// cookie_header 只由 muse.ai 域 cookie 重新拼（旧记录的头里混了第三方域 cookie）。
+		if len(cks) > 0 {
+			parts := make([]string, 0, len(cks))
+			for _, it := range cks {
+				if m, ok := it.(map[string]any); ok {
+					name, _ := m["name"].(string)
+					if strings.TrimSpace(name) == "" {
+						continue
+					}
+					val, _ := m["value"].(string)
+					parts = append(parts, name+"="+val)
+				}
+			}
+			out["cookie_header"] = strings.Join(parts, "; ")
+		}
+	} else {
+		out["cookies"] = []any{}
+	}
+	return out
+}
+
+// filterMuseCookies 只保留 muse.ai / .muse.ai 域的 cookie（号池恢复登录态只需要这些；
+// 第三方像素域的 datr / __cf_bm 等不导出）。旧记录也按此规则过滤。
+func filterMuseCookies(list []any) []any {
+	out := make([]any, 0, len(list))
+	for _, it := range list {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		domain, _ := m["domain"].(string)
+		if d := strings.ToLower(strings.TrimSpace(domain)); d == "muse.ai" || d == ".muse.ai" {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// normalizeSessionCookies 统一成 Cookie-Editor / EditThisCookie 兼容格式
+// （domain/expirationDate/hostOnly/httpOnly/name/path/sameSite/secure/session/storeId/value）。
+// 早期记录存的是精简格式（expires/大写 sameSite），这里顺手转换；新格式原样返回。
+func normalizeSessionCookies(list []any) []any {
+	out := make([]any, 0, len(list))
+	for _, it := range list {
+		m, ok := it.(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, has := m["expirationDate"]; has {
+			out = append(out, m)
+			continue
+		}
+		domain, _ := m["domain"].(string)
+		rawSame, _ := m["sameSite"].(string)
+		var same any
+		switch strings.ToLower(rawSame) {
+		case "strict":
+			same = "strict"
+		case "lax":
+			same = "lax"
+		case "none":
+			same = "no_restriction"
+		default:
+			same = nil
+		}
+		exp, hasExp := m["expires"].(float64)
+		session := !hasExp || exp <= 0
+		entry := map[string]any{
+			"domain": domain, "hostOnly": !strings.HasPrefix(domain, "."),
+			"httpOnly": m["httpOnly"], "name": m["name"], "path": m["path"],
+			"sameSite": same, "secure": m["secure"], "session": session,
+			"storeId": nil, "value": m["value"],
+		}
+		if !session {
+			entry["expirationDate"] = exp
+		}
+		out = append(out, entry)
+	}
+	return out
 }

@@ -457,3 +457,48 @@ Adobe 注册与 ChatGPT、Grok 完全隔离：独立数据表 `adobe_registratio
 **变更理由**：用户实测：已有 Meta 账号的邮箱重登时会先出「Continue with your Meta Account」选择页，点 Continue 后才到「Get started with Muse」页，再点 Continue 才进 Muse；这些 Continue 步骤要纳入自动流程。
 
 **影响范围**：`internal/musereg`、README。
+
+### 2026-12-16 - Muse：采集浏览器会话并支持 Cookie 导出（号池用）
+
+**变更内容**：
+- `internal/musereg/flow.go` 新增 `captureSession`（落地并点完 Continue 后调用）：CDP `Network.getAllCookies` 取全量 Cookie（含 httpOnly、domain/path/expires/sameSite）+ 拼 `cookie_header`，顶层页取 UA / 时区 / 屏幕 / 语言 / DPR，连同 `mode`（shifter/direct）、出口 IP/城市/运营商、`captured_at` 存进 `Result.Session`。
+- `internal/models/muse.go` 新增 `session` 列；`internal/museproducer` 落库；`internal/handlers/muse.go` 新增导出格式 `web`（`*.session.json`；多账号 zip），对象含账号字段 + cookies/cookie_header/user_agent/指纹/出口/mode。
+- `static/muse.js` / `static/muse.html` 增加「Cookie」行内按钮、「导出未出库→账号 Cookie」、批量「导出 Cookie」。
+- `internal/musereg/exitip.go`：`riskyOrgKeywords` 增补 NTT DOCOMO 移动（AS9605）/ DOCOMO Inc；`RiskyEgress` 对 Google Fiber 例外（住宅宽带）。
+
+**变更理由**：号池需要 Cookie 恢复登录态。注意：Shifter 模式下 muse 页面在 `web.p.shifter.io` iframe 里，Cookie 属 Shifter 域（mode=shifter），不能直接复用；直连模式（住宅代理直连 muse.ai）Cookie 属 muse.ai/Meta 真域才可用于浏览器会话恢复（需同出口 IP + 同 UA）。
+
+**影响范围**：`internal/musereg`、`internal/models`、`internal/museproducer`、`internal/handlers`、`static/muse.*`、README。
+
+### 2026-12-16 - Muse：老邮箱重跑卡在「Continue with your Meta Account」等三类失败修复
+
+**问题（20:42–20:56 直连 JP 并发 3 重跑旧失败邮箱的实测）**：
+1. 已有 Meta 账号的邮箱验证码后会先出「Continue with your Meta Account」选择页；`waitFrame(profile-form)` 不认这页 → 干等 120s 报「profile-form 超时未出现」（#8/#10/#13/#16）。
+2. 验证码页红字 `We couldn't complete your login. Try again.` 没在瞬时错误表里 → 同样空等 120s（#9）。
+3. #17/#18 连续硬拒触发 `noteRefusal` → `StopAll()` 把并发中的 #14 中途掐断（其 ctx 被 cancel → waitFrame 立刻退出，误报超时）。
+
+**修复**：
+- `waitFrame`：`profile-form` 等待期间自动 `clickContinueWithMeta`（点 Continue）→ `dismissOIDCDeadPage`（直连模式点错误页 Go Back）→ 已到落地页则提前返回；`run()` 资料循环遇到 `pf==nil` 且 classifyNow 命中 landing/login 时跳过资料页。
+- `waitFrame` 瞬时错误表补 `couldn't complete your login` 与 `check what you entered and try again` → 立刻返回 `ErrRequestTransient`，走原地重点 Confirm / 换出口重试。
+- `noteRefusal` 改为 `endTopUp()`（只停补新任务，不掐断在跑任务）；`StopAll` 仅用于手动停止。
+- 新增 `dismissOIDCDeadPage`：Shifter 点顶栏「后退」，直连点 `auth.meta.com` 错误页里的 Go Back。
+
+**影响范围**：`internal/musereg/flow.go`、`internal/museproducer/producer.go`、README。
+
+### 2026-12-16 - Muse：工作区激活 + 验收；Cookie 只导 muse.ai 域
+
+**问题**：导出的账号是「只注册未激活工作区」状态——`POST /api/auth/check` 返回 403 `{"type":"hatchAdmissionInvalidated","reason":"activation"}`，`GET /api/session` 返回 `{"status":"none"}`（没有 vm_id），导进号池没法用；且导出的 Cookie 混了 Twitter/LinkedIn/Facebook 等第三方域（重复 datr、__cf_bm），`cookie_header` 被污染。
+
+**变更**：
+- `internal/musereg/flow.go`：
+  - 新增 `activateWorkspace` + `probeWorkspace` + `stepOnboarding`：落地 `ready` 并点 Continue 后（「Setting up Muse / Preparing…」）走完首次引导（自动填名字、点 Continue/Get started/Skip 等推进按钮），轮询验收 `POST /api/auth/check`（200 且 ok:true）与 `GET /api/session`（200 且 `status:"assigned"`，取 `vm_id`）；6 分钟超时；掉到年龄验证/等候名单立即失败。**注意 `/api/session` 激活后响应 1KB+（含 vms 数组），不能截断后再解析 JSON**（首版截 400 字导致 status 识别不到）。
+  - `run()`：`ready` 落地后调用 `activateWorkspace`；未通过则落地记 `unactivated`，`Result.Activated=false`、`Result.ActivationDetail=接口摘要`。
+  - `captureSession`：只保留 `muse.ai` / `.muse.ai` 域 cookie（`museCookieDomain`），`cookie_header` 只拼这些；缺 `hatch_sess`/`__Host-hatch_one_tap`/`hatch_native_auth_device`/`hatch_vml`/`datr` 时告警；session 里加 `activated`、`activation` 摘要。
+- `internal/musereg/musereg.go`：`Result` 加 `Activated`、`ActivationDetail`。
+- `internal/museproducer/producer.go`：新增 `case "unactivated"`（`register_failed` + note「工作区未激活…」，不导出）；`internal/prodcore` 归类「工作区未激活(需重试)」。
+- `internal/handlers/muse.go`：`museSessionObject` 过滤非 muse 域 cookie 并重算 `cookie_header`（旧记录也按此规则过滤）；`normalizeSessionCookies` 兼容旧格式。
+- 修复 #45（实际已激活但被旧截断逻辑误判）：`status=registered`，session `activated` 同步为 true。
+
+**验证**：#45（ShifrinSutphin57@outlook.com）激活后实测 `auth/check` 200 ok:true、`session` status=assigned vm_id=d827b24b-…；导出 web：13 个 cookie 全是 muse.ai/.muse.ai（datr/ps_l/ps_n/wd/dpr/hatch_native_auth_temp/hatch_native_auth_device/_fbp/hatch_sess/__Host-hatch_one_tap/layout_state/theme/hatch_vml），cookie_header 仅 muse 域。
+
+**影响范围**：`internal/musereg`、`internal/museproducer`、`internal/handlers`、`internal/prodcore`、README。

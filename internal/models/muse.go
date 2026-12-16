@@ -23,9 +23,12 @@ type MuseRegistration struct {
 	PageText string `gorm:"size:255" json:"page_text"`
 
 	AuthData string `gorm:"type:text" json:"-"`
-	Log      string `gorm:"type:text" json:"log,omitempty"`
-	Shot     []byte `gorm:"type:blob" json:"-"`
-	Note     string `gorm:"type:text" json:"note"`
+	// Session 是浏览器会话快照 JSON（cookies / cookie_header / user_agent / 时区/屏幕等），
+	// 供号池恢复登录态；Shifter 模式下 cookie 属 Shifter 域（mode 字段标明），复用价值有限。
+	Session string `gorm:"type:text" json:"-"`
+	Log     string `gorm:"type:text" json:"log,omitempty"`
+	Shot    []byte `gorm:"type:blob" json:"-"`
+	Note    string `gorm:"type:text" json:"note"`
 
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`

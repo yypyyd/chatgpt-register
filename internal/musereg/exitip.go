@@ -104,6 +104,7 @@ func ProbeProxy(raw string, timeout time.Duration) (*ExitIP, error) {
 var riskyOrgKeywords = []string{
 	"t-mobile", "sprint", "metropcs", "boost mobile", "cricket", "verizon wireless",
 	"at&t mobility", "cellco", "tracfone", "mint mobile", "us cellular",
+	"ntt docomo, inc", "ntt docomo inc", // 日本 NTT DOCOMO 移动(AS9605)；NTT DOCOMO BUSINESS(AS4713) 是固网，别误伤
 	"amazon", "google", "microsoft", "digitalocean", "ovh", "hetzner", "linode",
 	"vultr", "oracle", "alibaba", "tencent", "cloudflare", "contabo", "leaseweb",
 	"m247", "datacamp", "packet hub",
@@ -113,6 +114,10 @@ var riskyOrgKeywords = []string{
 func RiskyEgress(org string) bool {
 	low := strings.ToLower(org)
 	if low == "" {
+		return false
+	}
+	// Google Fiber 是住宅宽带（Shifter US 出过，实测可用）；"google" 只该命中 Google Cloud/机房。
+	if strings.Contains(low, "google fiber") {
 		return false
 	}
 	for _, kw := range riskyOrgKeywords {

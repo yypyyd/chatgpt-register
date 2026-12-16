@@ -36,7 +36,7 @@ type liveRunner struct {
 
 func newLiveRunners() map[string]*liveRunner {
 	return map[string]*liveRunner{
-		"devin":     {},
+		"devin":    {},
 		"chatgpt":  {},
 		"grok":     {},
 		"adobe":    {},
