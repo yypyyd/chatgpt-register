@@ -394,3 +394,66 @@ Adobe 注册与 ChatGPT、Grok 完全隔离：独立数据表 `adobe_registratio
 **变更理由**：页面刷新会导致原批量任务永久中断；逐条删除大量记录效率低且容易遗漏。
 
 **影响范围**：邮箱导入与状态流转、Microsoft OAuth 重试、Gin 路由、邮箱管理、GPT 注册、仪表盘、项目与模块文档。
+
+### 2026-09-26 - 新增 Muse (muse.ai) 注册渠道
+
+**变更内容**：移植 muse-kit（Python）为 `internal/musereg`（Shifter 网页代理守门、比特浏览器指纹 profile / rod 回退、iframe 隔离世界填表）、`internal/museproducer`（无代理池、按收件人精确匹配取码、落地判定映射 registered/waitlist/register_failed）、`internal/models` MuseRegistration 表、`/api/muse/*` 路由与「Muse 注册」页面；`mailfetch.Message` 增加 To 字段用于并发取码防串线；设置键 `muse_mail_domain / muse_country / muse_bitbrowser_api / muse_headless / muse_max_concurrency`。
+
+**变更理由**：Muse 无密码账号、按落地页判定结果，且出口由 Shifter 代理决定，故不走项目代理池、也不做测活。
+
+**影响范围**：`internal/musereg`、`internal/museproducer`、`internal/handlers`、`internal/db`、`internal/mailfetch`、Gin 路由、static 页面与导航、README。
+
+### 2026-12-16 - Muse：拒绝态归因、出口 IP 查重、直连模式（修复「你目前无法创建新账户」）
+
+**变更内容**：
+- `internal/musereg/refusal.go`：新增拒绝文案规则表（中/英，signup_refused / signup_limited / email_rejected / code_wrong / proxy_down）与 `RefusalError`；守门、等待表单、提交后、落地各阶段命中即早停并归因，不再把「无法创建新账户」报成"profile-form 超时未出现"；`classifyLanding` 增加 `refused`。
+- `internal/musereg/exitip.go` + `models.MuseExitIP` + `muse_exit_ips` 表：出口 IP 查重（一个出口只建一个号）。Shifter 模式撞 IP 点「结束会话」重开（≤3 次），直连模式返回 `ErrIPReused` 由 producer 换代理重试（≤3 次）。
+- 直连模式 `Input.Direct` + `Input.Proxy`：不经 Shifter，用「渠道代理 → Muse」的住宅代理直连 muse.ai；比特 profile 写入代理（proxyType/host/port/账号密码），rod 回退路径支持 `--proxy-server` + 本地认证桥。未配代理时自动回退 Shifter，避免暴露本机 IP。
+- `proxypool` 新增 `muse` 渠道（label「Muse」，预算 8 分钟）；`museproducer` 直连时取渠道代理、撞 IP 换代理重试、连续 2 个硬拒自动停批；`prodcore.ClassifyFailure` 增加「被风控拒绝(换IP/换域名/冷却)」。
+- 修复 `monthNames` 漏 `December`；修复设置页 Muse 四个设置项只渲染不加载/不保存的问题，并新增 `muse_direct` 开关。
+- 旧 diaglive 诊断测试加 `MUSE_DIAG_PORT` 跳过守卫（原先默认连 50280 端口导致 `go test ./internal/musereg` 必红）。
+
+**变更理由**：线上实测（muse-kit 探针）表明：走 Shifter 时页面与后续请求都由 Shifter 通道转发，Meta 看到的是 Shifter 的共享出口 IP，浏览器里配住宅代理无效；且原实现没有任何拒绝态识别，撞「你目前无法创建新账户」后只会等到超时，归因为「守门失败 / profile-form 超时」，既看不出原因也不会停批。另外 `randIdentity` 的月份表漏了 December。
+
+**影响范围**：`internal/musereg`、`internal/museproducer`、`internal/models`、`internal/db`、`internal/proxypool`、`internal/prodcore`、`static/settings.html`、README。
+
+### 2026-12-16 - Muse：出口 IP 必须在主世界测（隔离世界会测到本机 IP）
+
+**问题**：`measureExitIP` 原先在该 frame 的隔离世界（`PageCreateIsolatedWorld`）里 `fetch('https://ipinfo.io/json')`，实测返回**本机出口**（如 `20.89.104.60` 东京 Azure）；而同样的 fetch 在**主世界**返回 Shifter 的香港出口（`42.200.83.15` HKT / `218.255.250.186` HKBN）。原因是 Shifter 在主世界里改写了 `fetch`（隔离世界看到的是浏览器原生 fetch，`window.fetch` 的 toString 仍是 native）。这会让 Shifter 模式下所有账号都测到同一个本机 IP，被 `muse_exit_ips` 查重误判成「出口 IP 已被使用过」。
+
+**修复**：`frames.go` 新增 `evalMain`（`Runtime.evaluate` + 该 frame 的默认执行上下文）与 `contextWatcher`（导航前用 `EachEvent(RuntimeExecutionContextCreated)` 收集 frameId→contextId；Rod 的 EachEvent 先 enable 再订阅，所以必须在导航前开始订阅）。`measureExitIP` 改走 `evalMain`。直连模式下浏览器级代理对两个世界都生效，主世界同样正确。
+
+**验证**：新增 `TestLiveDryRun`（`MUSE_DIAG=1 go test ./internal/musereg -run TestLiveDryRun -v`）：真实经 Shifter 打开 muse、过 Cap 验证、填好邮箱、Continue 可用后停在提交前（`Input.DryRun`，不发任何注册请求）。实测通过，出口 `42.200.83.15 / Tung Chung / HKT Limited`。
+
+### 2026-12-16 - Muse：排除台湾区；识别等候名单；记录年龄验证
+
+**变更内容**：
+- `internal/museproducer`：`museBlockedCountries`（`tw` → 「台湾区已排除（Muse 账号不可用/等候名单）」），`run()` 命中国家即写 `【地区已排除】` 并退出，不建浏览器/不烧邮箱；`defaultCountry` 由 `hk` 改为 `us`。
+- `internal/musereg/flow.go`：`classifyLanding` 的 waitlist 补充线上中文文案「你已加入等候名单 / 尚未在你的国家或地区开放」。
+- `static/settings.html`：`muse_country` 提示改为默认 `us` 并注明台湾已排除。
+- 数据：`muse_country` 改为 `us`；已产出的 3 个台湾账号（#19/#28/#30）标记为 `register_failed` + `【地区已排除】台湾区账号不可用…`（保留数据，可逆）。
+
+**变更理由**：用户实测台湾区账号打开 Muse 只进「你已加入等候名单 / Muse 尚未在你的国家或地区开放」，不能用；公开资料确认 Muse 18+ 需年龄验证（`muse.ai/access/verification`：视频自拍 / 证件 / 信用卡 $1 预授权 / 关联 IG 或 FB），`access/disclosure` 只是注册流程终点、不等于账号可完整使用。US/KR 的号全部停在该 challenge。
+
+**影响范围**：`internal/museproducer`、`internal/musereg`、`static/settings.html`、README。
+
+### 2026-12-16 - Muse：等候名单不加入、换 Shifter 出口重试；台湾区恢复可注册
+
+**变更内容**：
+- `internal/musereg/flow.go` 新增 `retryWaitlist` / `rotateShifterSessionTo` / `landingAfterRotate` / `reloginAndClassify` / `clickContinueWithMeta` / `waitlistCountryPlan`：落地 `waitlist` 时不点「Join waitlist」，结束 Shifter 会话换出口后重开 `/access` 再判；同国换 2 次仍等候就换别的国家出口（jp/tw/uk/us/sg/kr/hk）；换出口后若回登录页用同邮箱重新收码登录（含「Continue with your Meta Account」选择页点 Continue）。`run()` 落地等待循环也会先处理该选择页。
+- `internal/musereg/flow.go` 新增 `shifterEgressRisk`（并接入 `ensureExitIP`）：Shifter 出口命中机房/云（Cloudflare/Datacamp/AWS 等）或移动运营商（NTT DOCOMO 移动/T-Mobile 等）时，在提交邮箱前结束会话换出口（≤2 次）。Google Fiber 属住宅宽带，不算机房。
+- `internal/museproducer`：`museBlockedCountries` 清空（台湾区恢复可注册）；`defaultCountry` 改为 `jp`（日本出口实测免年龄验证）；`WaitCode` 取到码后把 `since` 推到该码邮件之后（`codeMailTime`），支持同一次注册内多次收码（换出口后重登）；`waitlist` 落地日志不再写「注册成功」。
+- 数据：此前被标记排除的 3 个台湾账号（#19/#28/#30）保持 `register_failed`，如需可另行恢复。
+- `static/settings.html`：`muse_country` 提示改为默认 `us` → 实际默认 `jp`（Muse 已开放地区；台湾恢复可用；美国/韩国会触发年龄验证）。
+
+**变更理由**：用户实测：落地等候名单时不要点「Join waitlist」；应换 Shifter 出口重试、仍等候继续换，必要时换别的国家 IP；台湾因此可以继续注册。日本出口（Shifter JP，固网 ISP）实测注册后直接到 `access/disclosure`，不触发 `Confirm your age`。
+
+**影响范围**：`internal/musereg`、`internal/museproducer`、`static/settings.html`、README。
+
+### 2026-12-16 - Muse：`Get started with Muse` 页自动点 Continue 进入 onboarding
+
+**变更内容**：`internal/musereg/flow.go` 新增 `advanceDisclosure`：落地 `ready`（`access/disclosure`「Get started with Muse」）后自动点 Continue，并记录后续 onboarding 页面（起名/连接服务等）；遇到可点的 Continue/Get started/Next 继续点，需要填输入（按钮 disabled）就停下，绝不点授权/连接类按钮。`Continue with your Meta Account` 选择页的 Continue 由 `clickContinueWithMeta` 负责（已在落地等待与换出口重试里调用）。
+
+**变更理由**：用户实测：已有 Meta 账号的邮箱重登时会先出「Continue with your Meta Account」选择页，点 Continue 后才到「Get started with Muse」页，再点 Continue 才进 Muse；这些 Continue 步骤要纳入自动流程。
+
+**影响范围**：`internal/musereg`、README。

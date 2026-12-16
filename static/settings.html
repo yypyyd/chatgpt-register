@@ -65,16 +65,29 @@
             <span class="suffix">个</span>
           </div>
         </div>
-        <div class="field">
-          <label>· Lovart 并发</label>
-          <div class="input-suffix">
-            <input id="set-conc-lovart" class="px-input" type="number" min="1" max="100" placeholder="跟随全局">
-            <span class="suffix">个</span>
-          </div>
+        <div class="field">
+
+          <label>· Lovart 并发</label>
+
+          <div class="input-suffix">
+
+            <input id="set-conc-lovart" class="px-input" type="number" min="1" max="100" placeholder="跟随全局">
+
+            <span class="suffix">个</span>
+
+          </div>
+
         </div>        <div class="field">
           <label>· Devin 并发</label>
           <div class="input-suffix">
             <input id="set-conc-devin" class="px-input" type="number" min="1" max="100" placeholder="跟随全局">
+            <span class="suffix">个</span>
+          </div>
+        </div>
+        <div class="field">
+          <label>· Muse 并发</label>
+          <div class="input-suffix">
+            <input id="set-conc-muse" class="px-input" type="number" min="1" max="100" placeholder="跟随全局">
             <span class="suffix">个</span>
           </div>
         </div>
@@ -215,6 +228,49 @@
 
       <div class="px-panel settings-card">
         <div class="settings-head">
+          <span class="settings-icon violet">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l9 6-9 6-9-6 9-6z"/><path d="M21 15l-9 6-9-6"/></svg>
+          </span>
+          <div>
+            <h2>Muse 设置</h2>
+            <p>Muse.ai 注册专用参数</p>
+          </div>
+        </div>
+        <div class="field">
+          <label>注册邮箱域名</label>
+          <span class="field-hint">留空则用账号邮箱</span>
+          <input id="set-muse-mail-domain" class="px-input" type="text" spellcheck="false" autocomplete="off" placeholder="留空则用账号邮箱">
+        </div>
+        <div class="field">
+          <label>注册国家</label>
+          <span class="field-hint">Shifter/代理出口国家，默认 us（Muse 已开放地区如 us/ca/jp/uk/sg/au/br/kr 等；台湾 tw 已排除）</span>
+          <input id="set-muse-country" class="px-input" type="text" spellcheck="false" autocomplete="off" placeholder="默认 us">
+        </div>
+        <div class="field">
+          <label>比特浏览器 API 地址</label>
+          <span class="field-hint">默认 http://127.0.0.1:54345</span>
+          <input id="set-muse-bitbrowser-api" class="px-input" type="text" spellcheck="false" autocomplete="off" placeholder="http://127.0.0.1:54345">
+        </div>
+        <label class="switch-row">
+          <input id="set-muse-headless" type="checkbox">
+          <span class="switch-ui"></span>
+          <span class="switch-label">无头模式（headless）</span>
+        </label>
+        <label class="switch-row">
+          <input id="set-muse-direct" type="checkbox">
+          <span class="switch-ui"></span>
+          <span class="switch-label">直连模式（不经过 Shifter，出口用「渠道代理 → Muse」）</span>
+        </label>
+        <div class="field">
+          <span class="field-hint">走 Shifter 时出口是 Shifter 的共享香港 IP，浏览器里配的住宅代理不起作用；直连模式下住宅代理才是 Meta 真正看到的出口。未启用 Muse 渠道代理时会自动回退 Shifter。出口 IP 会查重，一个出口只建一个号。</span>
+        </div>
+        <div class="settings-foot">
+          <button class="px-btn primary" onclick="saveSettings()">保存设置</button>
+        </div>
+      </div>
+
+      <div class="px-panel settings-card">
+        <div class="settings-head">
           <span class="settings-icon amber">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
           </span>
@@ -245,7 +301,7 @@
 </div>
 
 <div id="toast" class="toast" style="display:none"></div>
-<script src="/static/layout.js?v=11"></script>
+<script src="/static/layout.js?v=12"></script>
 <script src="/static/proxy-settings.js?v=2"></script>
 <script>
 async function loadSettings() {
@@ -258,6 +314,7 @@ async function loadSettings() {
   document.getElementById('set-conc-leonardo').value = d.leonardo_max_concurrency || '';
   document.getElementById('set-conc-lovart').value = d.lovart_max_concurrency || '';
   document.getElementById('set-conc-devin').value = d.devin_max_concurrency || '';
+  document.getElementById('set-conc-muse').value = d.muse_max_concurrency || '';
   document.getElementById('set-fission-count').value = d.fission_count || '5';
   document.getElementById('set-retry-cooldown').value = d.retry_cooldown_min || '30';
   document.getElementById('set-mailbox-interval').value = d.mailbox_interval_min || '5';
@@ -268,6 +325,12 @@ async function loadSettings() {
   document.getElementById('set-captcha-proxy').value = d.captcha_2captcha_proxy || '';
   // 默认开启：未设置时视为开启（换代理重碰免题）。
   document.getElementById('set-adobe-arkose-reroll').checked = d.adobe_arkose_reroll !== '0';
+  // Muse 专用设置（原先只渲染不加载/不保存，等于永远用默认值）
+  document.getElementById('set-muse-mail-domain').value = d.muse_mail_domain || '';
+  document.getElementById('set-muse-country').value = d.muse_country || '';
+  document.getElementById('set-muse-bitbrowser-api').value = d.muse_bitbrowser_api || '';
+  document.getElementById('set-muse-headless').checked = d.muse_headless === '1';
+  document.getElementById('set-muse-direct').checked = d.muse_direct === '1';
 }
 
 async function saveCaptcha() {
@@ -296,10 +359,16 @@ async function saveSettings() {
     leonardo_max_concurrency: document.getElementById('set-conc-leonardo').value.trim(),
     lovart_max_concurrency: document.getElementById('set-conc-lovart').value.trim(),
     devin_max_concurrency: document.getElementById('set-conc-devin').value.trim(),
+    muse_max_concurrency: document.getElementById('set-conc-muse').value.trim(),
     fission_count: document.getElementById('set-fission-count').value.trim(),
     retry_cooldown_min: document.getElementById('set-retry-cooldown').value.trim(),
     mailbox_interval_min: document.getElementById('set-mailbox-interval').value.trim(),
     launch_stagger_sec: document.getElementById('set-launch-stagger').value.trim(),
+    muse_mail_domain: document.getElementById('set-muse-mail-domain').value.trim(),
+    muse_country: document.getElementById('set-muse-country').value.trim(),
+    muse_bitbrowser_api: document.getElementById('set-muse-bitbrowser-api').value.trim(),
+    muse_headless: document.getElementById('set-muse-headless').checked ? '1' : '0',
+    muse_direct: document.getElementById('set-muse-direct').checked ? '1' : '0',
   };
   const r = await api('/api/settings', {
     method: 'PUT',

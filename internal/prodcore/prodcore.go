@@ -159,6 +159,11 @@ func ClassifyFailure(msg string) string {
 		return "账号已存在"
 	case strings.Contains(msg, "取消"):
 		return "已取消"
+	case strings.Contains(msg, "被风控拒绝") || strings.Contains(msg, "无法创建新账户") ||
+		strings.Contains(msg, "出口 IP 已被使用"):
+		return "被风控拒绝(换IP/换域名/冷却)"
+	case strings.Contains(msg, "请求未完成"):
+		return "请求被拒(换出口重试)"
 	case strings.Contains(msg, "图形验证") || strings.Contains(msg, "被拦") || strings.Contains(msg, "风控") || strings.Contains(m, "challenge"):
 		return "被风控(建议换IP)"
 	case strings.Contains(msg, "验证码"):

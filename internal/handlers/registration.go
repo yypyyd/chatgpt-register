@@ -16,6 +16,7 @@ import (
 	"chatgpt-register/internal/mailfetch"
 	"chatgpt-register/internal/mailverify"
 	"chatgpt-register/internal/models"
+	"chatgpt-register/internal/museproducer"
 	"chatgpt-register/internal/producer"
 	"chatgpt-register/internal/proxypool"
 
@@ -31,6 +32,7 @@ type Handler struct {
 	GrokProducer     *grokproducer.Producer
 	AdobeProducer    *adobeproducer.Producer
 	LeonardoProducer *leonardoproducer.Producer
+	MuseProducer     *museproducer.Producer
 	LovartProducer   *lovartproducer.Producer
 	DevinProducer    *devinproducer.Producer
 	GmailProducer    *gmailproducer.Producer
@@ -49,7 +51,7 @@ func New(db *gorm.DB, authSvc *auth.Service, browser *browserboot.Manager) (*Han
 		return nil, err
 	}
 	proxies := proxypool.New(db)
-	h := &Handler{DB: db, Mail: mail, Auth: authSvc, Producer: producer.New(db, mail, proxies), GrokProducer: grokproducer.New(db, mail, proxies), AdobeProducer: adobeproducer.New(db, mail, proxies), LeonardoProducer: leonardoproducer.New(db, mail, proxies), LovartProducer: lovartproducer.New(db, mail, proxies), DevinProducer: devinproducer.New(db, mail, proxies), GmailProducer: gmailproducer.New(db, proxies), Browser: browser, MailboxVerifier: verifier, Live: newLiveRunners(), GPTCredentials: chatgptauth.New(db), Proxies: proxies}
+	h := &Handler{DB: db, Mail: mail, Auth: authSvc, Producer: producer.New(db, mail, proxies), GrokProducer: grokproducer.New(db, mail, proxies), AdobeProducer: adobeproducer.New(db, mail, proxies), LeonardoProducer: leonardoproducer.New(db, mail, proxies), MuseProducer: museproducer.New(db, mail, proxies), LovartProducer: lovartproducer.New(db, mail, proxies), DevinProducer: devinproducer.New(db, mail, proxies), GmailProducer: gmailproducer.New(db, proxies), Browser: browser, MailboxVerifier: verifier, Live: newLiveRunners(), GPTCredentials: chatgptauth.New(db), Proxies: proxies}
 	h.startGPTCredentialMigration()
 	return h, nil
 }

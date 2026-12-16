@@ -204,13 +204,14 @@ func listIMAPFolder(session imapSession, folder string, limit int) ([]Message, e
 			continue
 		}
 		from, fromName := envelopeSender(item.Envelope)
+		to := envelopeRecipients(item.Envelope)
 		received := item.InternalDate
 		if received.IsZero() {
 			received = item.Envelope.Date
 		}
 		output = append(output, Message{
 			ID: encodeIMAPID(folder, item.Uid), From: from, FromName: fromName,
-			Subject: item.Envelope.Subject, ReceivedAt: received,
+			To: to, Subject: item.Envelope.Subject, ReceivedAt: received,
 		})
 	}
 	if err := <-done; err != nil {
@@ -271,6 +272,22 @@ func envelopeSender(envelope *imap.Envelope) (string, string) {
 	return address.MailboxName + "@" + address.HostName, address.PersonalName
 }
 
+// envelopeRecipients 把信封里的收件人拼成逗号分隔的地址串（小写），
+// 供按收件地址精确匹配验证码邮件（多个注册共用一个收信箱时防串号）。
+func envelopeRecipients(envelope *imap.Envelope) string {
+	if envelope == nil {
+		return ""
+	}
+	parts := make([]string, 0, len(envelope.To))
+	for _, address := range envelope.To {
+		if address == nil {
+			continue
+		}
+		parts = append(parts, strings.ToLower(address.MailboxName+"@"+address.HostName))
+	}
+	return strings.Join(parts, ",")
+}
+
 func encodeIMAPID(folder string, uid uint32) string {
 	encodedFolder := base64.RawURLEncoding.EncodeToString([]byte(folder))
 	return fmt.Sprintf("imap:%s:%d", encodedFolder, uid)
@@ -303,6 +320,13 @@ func parseMIMEMessage(raw io.Reader) (Message, error) {
 	if addresses, addressErr := reader.Header.AddressList("From"); addressErr == nil && len(addresses) > 0 {
 		result.From = addresses[0].Address
 		result.FromName = addresses[0].Name
+	}
+	if addresses, addressErr := reader.Header.AddressList("To"); addressErr == nil && len(addresses) > 0 {
+		parts := make([]string, 0, len(addresses))
+		for _, address := range addresses {
+			parts = append(parts, strings.ToLower(address.Address))
+		}
+		result.To = strings.Join(parts, ",")
 	}
 	for {
 		part, nextErr := reader.NextPart()

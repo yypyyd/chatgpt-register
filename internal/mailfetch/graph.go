@@ -34,6 +34,26 @@ type graphMessage struct {
 			Name    string `json:"name"`
 		} `json:"emailAddress"`
 	} `json:"from"`
+	// ToRecipients 收件人列表：验证码邮件按收件地址精确匹配时必须用它。
+	ToRecipients []struct {
+		EmailAddress struct {
+			Address string `json:"address"`
+			Name    string `json:"name"`
+		} `json:"emailAddress"`
+	} `json:"toRecipients"`
+}
+
+// recipients 把收件人拼成逗号分隔的小写地址串，与 IMAP 的 envelopeRecipients 保持一致。
+func (m graphMessage) recipients() string {
+	parts := make([]string, 0, len(m.ToRecipients))
+	for _, to := range m.ToRecipients {
+		address := strings.ToLower(strings.TrimSpace(to.EmailAddress.Address))
+		if address == "" {
+			continue
+		}
+		parts = append(parts, address)
+	}
+	return strings.Join(parts, ",")
 }
 
 func (c *Client) verifyGraph(ctx context.Context, accessToken string) error {
@@ -78,7 +98,8 @@ func (c *Client) listGraphMessages(ctx context.Context, accessToken string, limi
 			received, _ := time.Parse(time.RFC3339, item.ReceivedDateTime)
 			output = append(output, Message{
 				ID: item.ID, From: item.From.EmailAddress.Address,
-				FromName: item.From.EmailAddress.Name, Subject: item.Subject, ReceivedAt: received,
+				FromName: item.From.EmailAddress.Name, To: item.recipients(),
+				Subject: item.Subject, ReceivedAt: received,
 			})
 		}
 	}
@@ -94,7 +115,7 @@ func (c *Client) listGraphFolder(ctx context.Context, accessToken, folder string
 	query := url.Values{}
 	query.Set("$top", fmt.Sprintf("%d", top))
 	query.Set("$orderby", "receivedDateTime desc")
-	query.Set("$select", "id,subject,receivedDateTime,from")
+	query.Set("$select", "id,subject,receivedDateTime,from,toRecipients")
 	u := fmt.Sprintf("%s/me/mailFolders/%s/messages?%s", graphBase, folder, query.Encode())
 	resp, err := c.graphGet(ctx, accessToken, u)
 	if err != nil {

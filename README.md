@@ -257,6 +257,24 @@ Grok 跟随官网的 JSON 注册流程，通过 Node.js 执行官网 Castle SDK�
 - **风控说明**：Lovart 对自动化注册/生图的风控较严。直连服务器/机房 IP 注册的账号登录正常，但首次提交生图任务常返回 `1200000400 GenerationFrozen`（页面显示「账号异常，限制发起任务」，默认 30 分钟）。实测用固定住宅代理注册的账号可以成功出图（如 `fal/flux-2-pro`，1024×1024，约 4 credits）；建议 Lovart 渠道使用固定住宅代理（优先 list 模式），并尽量让注册与后续生图保持同一出口 IP，避免短时间连续切换 IP 或批量提交任务。
 - **生图接口备注**：`POST https://lgw.lovart.ai/v1/generator/tasks`，需 `token`、`X-Send-Timestamp`、`X-Req-Uuid`、`X-Client-Signature`（签名由站点 `signature_wasm_bg.wasm` 生成）；任务结果通过 `GET /v1/generator/tasks?task_id=...` 查询。
 
+### Muse 注册（muse.ai，浏览器注册，独立模块）
+
+独立页面「Muse 注册」、独立数据表 `muse_registrations`、独立路由 `/api/muse/*`。Muse 无密码账号：邮箱 → 验证码 → 姓名/生日资料，按落地页判定注册结果（`ready` 成功 / `waitlist` 等候区 / 登录页视为失败）。
+
+- **出口有两种模式**：
+  - 默认经 `shifter.io` 网页代理按国家（默认 `jp`，Shifter 支持 jp/tw/sg/kr/us/uk/mo）打开 muse.ai，自动点过 Shifter 人机验证。**注意：走 Shifter 时注册请求由 Shifter 的通道发出，Meta 看到的是 Shifter 的共享出口 IP，浏览器里配的住宅代理不起作用。**
+  - `muse_direct=1` 直连模式：不经 Shifter，浏览器直接用「渠道代理 → Muse」的住宅代理访问 muse.ai，此时住宅代理才是 Meta 真正看到的出口。未配置 Muse 渠道代理时自动回退 Shifter。
+- **拒绝态识别与归因**：识别中/英「你目前无法创建新账户、操作过于频繁、邮箱不可用、验证码不正确」等文案（弹窗优先），命中立即停手并按 `被风控拒绝[signup_refused]` 记录到 note，不再白等超时；连续 2 个账号被硬拒会自动停批（避免把整批出口 IP 烧掉）。
+- **出口 IP 查重**：`muse_exit_ips` 表记录用过的出口 IP，一个出口只建一个号。走 Shifter 撞 IP 时点「结束会话」重开（最多 3 次）；直连模式撞 IP 时换一个渠道代理重试（最多 3 次）；换不到就失败退出。
+- **比特浏览器优先**：本地 BitBrowser API（默认 `http://127.0.0.1:54345`，设置键 `muse_bitbrowser_api`）可用时按国家建指纹 profile（清 Cookie/缓存、关 WebRTC；直连模式下把渠道代理写进 profile）；不可达自动回退 rod 启动器（同样支持代理，带认证时走本地认证桥）。
+- **自动填表**：邮箱（真实键入逐字符校验）→ 验证码（邮箱池按收件人精确匹配取码）→ 姓名/生日下拉选择（校验回读）→ Confirm；落地页复查 `muse.ai/access`。表单探针中英双语，生日月份覆盖 12 个月（含 December）。
+- **随机注册邮箱**：设置 `muse_mail_domain` 后每号生成随机前缀@域名；留空则直接用邮箱账号地址。
+- **导出（三种格式，导出即出库）**：账号 TXT（`email|first|last|birthday|code|country`）/ 单号 JSON / 批量数组，含 `platform:"muse"` 元数据。
+- **等候名单（waitlist）处理**：落地在等候名单时**不点「Join waitlist」**——用 Shifter 点「结束会话」换出口，重开 `/access` 再判：先同国换 2 次，仍等候就依次换别的国家出口（jp/tw/uk/us/sg/kr/hk）；换出口后若回到登录页，用同一邮箱重新收码登录（取码 `since` 会往后推，不复用旧码），遇到「Continue with your Meta Account」选择页点 Continue 用已有账号。全部换完仍等候才记 `waitlist`。台湾区因此恢复可注册（`museBlockedCountries` 目前为空）。
+- **Continue 页处理**：「Continue with your Meta Account」选择页（已有 Meta 账号时出现）自动点 Continue 用已有账号；「Get started with Muse」（`access/disclosure`）页也自动点 Continue 进入 Muse，并把后续 onboarding（起名、连接服务等）页面记进日志；不点授权/连接类按钮。
+- **Muse 年龄验证（2026-12 起）**：账号创建后，Muse 还要求年龄确认（`muse.ai/access/verification`，18+：视频自拍 / 上传证件 / 信用卡 $1 预授权 / 关联 Instagram 或 Facebook）。**实测日本出口（Shifter JP，固网 ISP 如 OPTAGE/IIJ/Sony）注册后直接到 `access/disclosure`，不触发年龄验证**；US/KR 实测都停在 `Confirm your age`。`Confirm your age` 统一按 `challenge` 记录。
+- **Shifter 出口质量筛选**：Shifter 出口池混有 Cloudflare/Datacamp 机房与移动运营商（NTT DOCOMO/T-Mobile 等），实测这类出口基本必被拒；命中 `shifterEgressRisk` 时在提交邮箱前就点「结束会话」换出口（≤2 次），不浪费邮箱。Google Fiber 是住宅宽带，不算机房。
+- **设置项**：`muse_mail_domain`、`muse_country`、`muse_bitbrowser_api`、`muse_headless`、`muse_direct`、`muse_max_concurrency`（设置页已能正常加载/保存这几项）。Muse 渠道代理在「渠道代理 → Muse」配置（API 或列表模式，粘性会话至少 9 分钟）。无测活（无会话凭据可验）。
 ---
 
 ## ⚙️ 使用指南

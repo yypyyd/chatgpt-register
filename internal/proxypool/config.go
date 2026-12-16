@@ -18,11 +18,12 @@ import (
 
 const MigrationKey = "internal_channel_proxy_migration_v1"
 
-var Channels = []string{"chatgpt", "grok", "adobe", "leonardo", "lovart", "devin", "gmail"}
+var Channels = []string{"chatgpt", "grok", "adobe", "leonardo", "lovart", "devin", "gmail", "muse"}
 
 var labels = map[string]string{
 	"chatgpt": "GPT", "grok": "Grok", "adobe": "Adobe",
 	"leonardo": "Leonardo", "lovart": "Lovart", "devin": "Devin", "gmail": "Gmail",
+	"muse": "Muse",
 }
 
 type Config struct {
@@ -39,7 +40,7 @@ func Label(channel string) string      { return labels[channel] }
 // All API leases also impose a deadline before the provider's rotation window.
 func RegistrationBudget(channel string) time.Duration {
 	switch channel {
-	case "chatgpt":
+	case "chatgpt", "muse":
 		return 8 * time.Minute
 	default:
 		return 5 * time.Minute

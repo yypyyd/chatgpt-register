@@ -34,6 +34,7 @@ type Message struct {
 	ID         string    `json:"id"`
 	From       string    `json:"from"`
 	FromName   string    `json:"from_name"`
+	To         string    `json:"to"`
 	Subject    string    `json:"subject"`
 	ReceivedAt time.Time `json:"received_at"`
 	HTML       string    `json:"html,omitempty"`

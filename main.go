@@ -151,6 +151,20 @@ func main() {
 		api.GET("/leonardo/registrations/:id/shot", h.LeonardoShot)
 		api.POST("/leonardo/download", h.LeonardoDownload)
 
+		// Muse (muse.ai) 注册
+		api.GET("/muse/registrations", h.MuseList)
+		api.DELETE("/muse/registrations", h.MuseDeleteAll)
+		api.POST("/muse/registrations", h.MuseStart)
+		api.POST("/muse/produce", h.MuseProduce)
+		api.GET("/muse/produce/status", h.MuseProduceStatus)
+		api.POST("/muse/produce/stop", h.MuseProduceStop)
+		api.POST("/muse/registrations/:id/code", h.MuseSubmitCode)
+		api.POST("/muse/registrations/:id/stop", h.MuseStop)
+		api.DELETE("/muse/registrations/:id", h.MuseDelete)
+		api.GET("/muse/registrations/:id/logs", h.MuseLog)
+		api.GET("/muse/registrations/:id/shot", h.MuseShot)
+		api.POST("/muse/download", h.MuseDownload)
+
 		api.POST("/leonardo/registrations/livecheck", h.LeonardoLiveCheckStart)
 		api.GET("/leonardo/registrations/livecheck/status", h.LeonardoLiveCheckStatus)
 		api.POST("/leonardo/registrations/:id/livecheck", h.LeonardoLiveCheckOne)
@@ -211,7 +225,7 @@ func main() {
 	}
 	httpFS := http.FS(sub)
 	r.StaticFS("/static", httpFS)
-	for _, p := range []string{"login", "dashboard", "mailboxes", "accounts", "grok", "adobe", "leonardo", "lovart", "devin", "gmail", "settings"} {
+	for _, p := range []string{"login", "dashboard", "mailboxes", "accounts", "grok", "adobe", "leonardo", "lovart", "devin", "muse", "gmail", "settings"} {
 		p := p
 		r.GET("/"+p, func(c *gin.Context) { c.FileFromFS(p+".html", httpFS) })
 	}

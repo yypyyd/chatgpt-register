@@ -84,6 +84,10 @@ func (h *Handler) dashChannels() []dashChannel {
 			p := h.DevinProducer.Snapshot()
 			return dashProgress{running: p.Running, runningNum: p.RunningNum, pending: p.Pending}
 		}},
+		{"muse", "Muse", "/muse", &models.MuseRegistration{}, func() dashProgress {
+			p := h.MuseProducer.Snapshot()
+			return dashProgress{running: p.Running, runningNum: p.RunningNum, pending: p.Pending}
+		}},
 	}
 }
 
