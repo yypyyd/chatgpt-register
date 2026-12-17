@@ -322,7 +322,19 @@ func RegisterProto(ctx context.Context, in Input) (*Result, error) {
 		return nil, err
 	}
 	if st >= 400 {
-		logf(in, "accept-tos HTTP %d: %s", st, clipStr(trimFields(string(raw)), 160))
+		rtxt := trimFields(string(raw))
+		logf(in, "accept-tos HTTP %d: %s", st, clipStr(rtxt, 260))
+		// checkpointRequired：账号被 Meta 要求做安全验证（"This account must complete a security
+		// checkpoint on the web."，需人工在网页完成）→ 继续轮询激活永远过不了，立刻按 challenge 类结束
+		// （不导出；producer 对这类 note 不再自动重试）。
+		if strings.Contains(strings.ToLower(rtxt), "checkpointrequired") {
+			res.Landing = "checkpoint"
+			res.PageText = "checkpointRequired: " + clipStr(rtxt, 160)
+			res.ActivationDetail = "checkpointRequired"
+			logf(in, "账号被 Meta 要求安全验证（checkpointRequired），不等激活，按 challenge 类失败记录")
+			f.fillSession()
+			return res, nil
+		}
 	} else {
 		logf(in, "accept-tos HTTP %d（已接受条款，等待工作区激活）", st)
 	}
@@ -687,7 +699,7 @@ func (f *protoFlow) waitActivation(ctx context.Context) (bool, string) {
 	lastDetail := "auth/check 未通过"
 	lastStatus := 0
 	for time.Now().Before(deadline) && ctx.Err() == nil {
-		st1, j1, _, err1 := f.postJSON(ctx, "/api/auth/check", map[string]any{}, nil)
+		st1, j1, raw1, err1 := f.postJSON(ctx, "/api/auth/check", map[string]any{}, nil)
 		checkOK := false
 		if j1 != nil {
 			checkOK, _ = j1["ok"].(bool)
@@ -711,6 +723,20 @@ func (f *protoFlow) waitActivation(ctx context.Context) (bool, string) {
 		if err1 == nil && err2 == nil && st1 == 200 && checkOK && st2 == 200 && sessStatus == "assigned" {
 			f.log("工作区激活验收通过：auth/check 200 ok=true；session status=assigned vm=%s", vmID)
 			return true, lastDetail
+		}
+		// auth/check 403 通常是「还没激活」（hatchAdmissionInvalidated，reason=activation），继续等；
+		// 但如果是 checkpoint 或其它非 activation 原因，永远不会通过 → 立刻结束，别空等到超时。
+		if err1 == nil && st1 == 403 {
+			reason := ""
+			if j1 != nil {
+				reason, _ = j1["reason"].(string)
+			}
+			lowRaw := strings.ToLower(string(raw1))
+			if strings.Contains(lowRaw, "checkpoint") || (reason != "" && !strings.EqualFold(reason, "activation")) {
+				detail := "auth/check 403: " + clipStr(trimFields(string(raw1)), 160)
+				f.log("工作区激活中止：%s", detail)
+				return false, detail
+			}
 		}
 		if time.Since(lastLog) > 10*time.Second {
 			lastLog = time.Now()

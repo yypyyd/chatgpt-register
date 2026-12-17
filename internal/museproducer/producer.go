@@ -164,10 +164,12 @@ func (p *Producer) StartFromAccounts(count int) ([]models.MuseRegistration, erro
 // cooling=true 表示还有失败邮箱可重试、只是没到冷却时间。
 func (p *Producer) claimTargets(count int) ([]models.MuseRegistration, bool, error) {
 	cutoff := time.Now().Add(-p.retryCooldown())
-	// 已注册/在跑的邮箱要排除；失败的邮箱过了冷却才允许重试。
+	// 已注册/在跑的邮箱要排除；失败的邮箱过了冷却才允许重试；
+	// 但「已被 Meta 挂起、需人工验证」的失败（challenge/checkpoint）是终态，不再重试。
+	deadCond, deadArgs := deadRetryCond()
 	blocked := p.db.Model(&models.MuseRegistration{}).
 		Select("email").
-		Where("status <> ? OR updated_at > ?", "register_failed", cutoff)
+		Where("(status <> ? OR updated_at > ?) AND ("+deadCond+")", append([]any{"register_failed", cutoff}, deadArgs...)...)
 
 	started := make([]models.MuseRegistration, 0, count)
 	// 优先用已注册 ChatGPT 账号（其邮箱已在邮箱池且可读验证码）。
@@ -244,11 +246,30 @@ func (p *Producer) claimOne(email string, mailboxID uint, note string) (*models.
 
 // hasCoolingFailure 是否还有失败邮箱只是没到冷却时间（此时值得等，而不是收工）。
 func (p *Producer) hasCoolingFailure(cutoff time.Time) bool {
+	deadCond, deadArgs := deadRetryCond()
 	var n int64
 	p.db.Model(&models.MuseRegistration{}).
-		Where("status = ? AND updated_at > ?", "register_failed", cutoff).
+		Where("status = ? AND updated_at > ? AND ("+deadCond+")", append([]any{"register_failed", cutoff}, deadArgs...)...).
 		Count(&n)
 	return n > 0
+}
+
+// deadRetryNotes 是「账号被 Meta 挂起、需人工处理」的失败 note 前缀：重试只会再撞一次，
+// 不参与失败重试（claimTargets / hasCoolingFailure 都排除）。
+var deadRetryNotes = []string{
+	"账号已创建但 Meta 要求确认真人（challenge）",
+	"账号已创建但被 Meta 要求安全验证（checkpointRequired",
+}
+
+// deadRetryCond 生成 SQL 条件：note 为空，或不属于 deadRetryNotes 里的终态失败。
+func deadRetryCond() (string, []any) {
+	parts := make([]string, 0, len(deadRetryNotes))
+	args := make([]any, 0, len(deadRetryNotes))
+	for _, pre := range deadRetryNotes {
+		parts = append(parts, "note NOT LIKE ?")
+		args = append(args, pre+"%")
+	}
+	return "note IS NULL OR (" + strings.Join(parts, " AND ") + ")", args
 }
 
 // retryCooldown 失败地址的重试冷却，跟设置页 retry_cooldown_min，0 = 不冷却。
@@ -696,6 +717,15 @@ func (p *Producer) run(id uint) {
 		// 资料已落库，先把状态标成 register_failed 并写清原因，人工可据此跟进。
 		note := fmt.Sprintf("账号已创建但 Meta 要求确认真人（challenge）: %s", res.PageText)
 		p.appendLog(id, "落地判定 challenge：账号已创建但需 Meta 确认真人，按待处理记录")
+		fields["status"] = "register_failed"
+		fields["note"] = prodcore.Truncate(note, 500)
+		p.db.Model(&models.MuseRegistration{}).Where("id = ?", id).Updates(fields)
+	case "checkpoint":
+		// 账号已创建，但 Meta 要求先在网页完成安全验证（accept-tos 403 checkpointRequired：
+		// "This account must complete a security checkpoint on the web."）。
+		// 记失败并写清原因；这类 note 属终态，不参与失败重试（见 deadRetryNotes）。
+		note := fmt.Sprintf("账号已创建但被 Meta 要求安全验证（checkpointRequired，需网页人工完成）: %s", res.PageText)
+		p.appendLog(id, "落地判定 checkpoint：账号已创建但需完成安全验证，按待处理记录（不再自动重试）")
 		fields["status"] = "register_failed"
 		fields["note"] = prodcore.Truncate(note, 500)
 		p.db.Model(&models.MuseRegistration{}).Where("id = ?", id).Updates(fields)
