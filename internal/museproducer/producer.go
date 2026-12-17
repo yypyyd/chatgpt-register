@@ -169,7 +169,7 @@ func (p *Producer) claimTargets(count int) ([]models.MuseRegistration, bool, err
 	deadCond, deadArgs := deadRetryCond()
 	blocked := p.db.Model(&models.MuseRegistration{}).
 		Select("email").
-		Where("(status <> ? OR updated_at > ?) AND ("+deadCond+")", append([]any{"register_failed", cutoff}, deadArgs...)...)
+		Where("(status <> ? OR updated_at > ?) OR "+deadCond, append([]any{"register_failed", cutoff}, deadArgs...)...)
 
 	started := make([]models.MuseRegistration, 0, count)
 	// 优先用已注册 ChatGPT 账号（其邮箱已在邮箱池且可读验证码）。
@@ -249,7 +249,7 @@ func (p *Producer) hasCoolingFailure(cutoff time.Time) bool {
 	deadCond, deadArgs := deadRetryCond()
 	var n int64
 	p.db.Model(&models.MuseRegistration{}).
-		Where("status = ? AND updated_at > ? AND ("+deadCond+")", append([]any{"register_failed", cutoff}, deadArgs...)...).
+		Where("status = ? AND updated_at > ? AND NOT ("+deadCond+")", append([]any{"register_failed", cutoff}, deadArgs...)...).
 		Count(&n)
 	return n > 0
 }
@@ -261,15 +261,15 @@ var deadRetryNotes = []string{
 	"账号已创建但被 Meta 要求安全验证（checkpointRequired",
 }
 
-// deadRetryCond 生成 SQL 条件：note 为空，或不属于 deadRetryNotes 里的终态失败。
+// deadRetryCond 生成 SQL 条件：note 属于 deadRetryNotes 里的终态失败（challenge/checkpoint）。
 func deadRetryCond() (string, []any) {
 	parts := make([]string, 0, len(deadRetryNotes))
 	args := make([]any, 0, len(deadRetryNotes))
 	for _, pre := range deadRetryNotes {
-		parts = append(parts, "note NOT LIKE ?")
+		parts = append(parts, "note LIKE ?")
 		args = append(args, pre+"%")
 	}
-	return "note IS NULL OR (" + strings.Join(parts, " AND ") + ")", args
+	return "(" + strings.Join(parts, " OR ") + ")", args
 }
 
 // retryCooldown 失败地址的重试冷却，跟设置页 retry_cooldown_min，0 = 不冷却。

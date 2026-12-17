@@ -572,6 +572,6 @@ Adobe 注册与 ChatGPT、Grok 完全隔离：独立数据表 `adobe_registratio
 - `proto.go`：`accept-tos` 非 200 时识别 `checkpointRequired` → 立即 `Landing="checkpoint"` 返回（日志带 checkpoint_url，可人工去网页过安全验证）；`waitActivation` 里 `auth/check` 403 若为 checkpoint 或 `reason != activation` → 立即中止，不再空等。
 - `producer.go`：新增 `Landing="checkpoint"` 落 note「账号已创建但被 Meta 要求安全验证（checkpointRequired，需网页人工完成）」；新增 `deadRetryNotes`（challenge / checkpoint 两类 note）+ `deadRetryCond()`，`claimTargets` 与 `hasCoolingFailure` 排除这两类终态失败，不再自动重试。
 
-**实测**：#8、#10（Dec-16 早上的挂起号）重试 → 老号重登 → `accept-tos` 403 checkpointRequired → ~15 秒内 fast-fail 并写入 checkpoint note（原来要空等 10 分钟）；验证 `claimTargets` 排除逻辑：dead-note 排除 4 个（#8/#10/#21/#25），其余 54 个普通失败仍可重试，eligible ChatGPT 母号 190 个。
+**实测**：#8、#10（Dec-16 早上的挂起号）重试 → 老号重登 → `accept-tos` 403 checkpointRequired → ~15 秒内 fast-fail 并写入 checkpoint note（原来要空等 10 分钟）；验证 `claimTargets` 排除逻辑：dead-note 排除 4 个（#8/#10/#21/#25），其余 54 个普通失败仍可重试（注：首版 dead-note 条件误用 AND，导致 #8/#10 又被重提；已改为 OR/NOT 并 SQL 复核，之后 8 个 checkpoint/challenge 死号全部排除）。
 
 **影响范围**：`internal/musereg/proto.go`（accept-tos checkpoint、waitActivation 早退）、`internal/museproducer/producer.go`（checkpoint landing、deadRetryNotes 排除）、README。
