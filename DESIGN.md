@@ -575,3 +575,13 @@ Adobe 注册与 ChatGPT、Grok 完全隔离：独立数据表 `adobe_registratio
 **实测**：#8、#10（Dec-16 早上的挂起号）重试 → 老号重登 → `accept-tos` 403 checkpointRequired → ~15 秒内 fast-fail 并写入 checkpoint note（原来要空等 10 分钟）；验证 `claimTargets` 排除逻辑：dead-note 排除 4 个（#8/#10/#21/#25），其余 54 个普通失败仍可重试（注：首版 dead-note 条件误用 AND，导致 #8/#10 又被重提；已改为 OR/NOT 并 SQL 复核，之后 8 个 checkpoint/challenge 死号全部排除）。
 
 **影响范围**：`internal/musereg/proto.go`（accept-tos checkpoint、waitActivation 早退）、`internal/museproducer/producer.go`（checkpoint landing、deadRetryNotes 排除）、README。
+
+### 2026-12-17 - GPT 纯协议注册卡死：Node Sentinel 管道双向死锁 + 硬超时兜底
+
+**现象**：13:17:52 的 GPT 批次（目标 10）5 个成功（13:18:51–13:20:04），5 个卡在「5 在跑」1.5 小时以上：`#203/#208/#213` 日志停在「验证码已发送，等待收件」，`#225/#231` 停在「提交资料（…）」；app 无任何外连 TCP、CPU 空闲；produce 永远 `running=true`。
+**定位**：5 个卡死任务全部阻塞在 **Node Sentinel 子进程（sentinel_node.js）的管道 IPC** 上 —— 杀掉 node 进程对后，对应记录 7 秒内报错结束，5/5 一一对应。根因是 Go↔Node 双向管道死锁：Go 只在等消息时读 stdout（旧 `readMsg` 每次临时起 `Scan` 协程，超时后遗留协程还会和下一次抢同一个 `bufio.Scanner`），`writeMsg` 写 stdin **没有超时**；node 的输出（SDK 日志 / Session Observer 快照）把 stdout 写满后 node 停读 stdin → Go 卡死在 `stdin.Write`；`attemptCtx` 8 分钟超时救不了（卡点不检查 ctx），并发槽被永久占用。
+**修复**：
+- `internal/codexreg/sentinel_node.go`：node 启动后起**常驻读协程**持续 drain stdout（JSON 行进 1024 缓冲 channel，非 JSON 行忽略）；`readMsg` 改从 channel 取（ctx/timeout，先取已缓冲消息，`readEnd` 处理退出）；`writeMsg` 加 20s 超时，超时/僵死 `kill()` node 并报错。
+- `internal/producer/producer.go`：`run()` 每个任务加 `jobHardTimeout = 35min` 硬超时兜底，到点强制按失败收尾、释放 inflight 与并发槽（`sem` 用 `sync.Once` 防重复释放），编排循环不会再永远「N 在跑」。
+**验证**：重建重启后跑 count=2：`#422 VickieFox4760`、`#421 LauraRodriguez4497` 均注册成功（14:50:13 / 14:50:27），node 进程自动退出无残留；5 个卡死记录已是 `register_failed`（可重试，均未建到号），无 `registering` 残留。
+**影响范围**：`internal/codexreg/sentinel_node.go`、`internal/producer/producer.go`、DESIGN。

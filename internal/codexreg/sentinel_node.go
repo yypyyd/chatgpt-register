@@ -27,12 +27,18 @@ var sentinelVersionedSDKRe = regexp.MustCompile(`https://(?:sentinel\.openai|cha
 type sentinelNode struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
-	sc     *bufio.Scanner
 	stderr bytesBuffer
 	mu     sync.Mutex
 	sdk    string
 	sdkURL string
 	ready  bool
+
+	// 常驻读协程把 node stdout 的 JSON 行投递到 msgs；readEnd 在读协程退出时关闭。
+	// 必须持续读 stdout：否则 node 的输出写满管道后会阻塞，Go 侧再往 stdin 写（无超时）
+	// 就形成双向管道死锁（2026-12-17 实测 5 个号卡死 1.5h+，只能杀 node 才解开）。
+	msgs    chan nodeMsg
+	readEnd chan struct{}
+	readErr error
 }
 
 type bytesBuffer struct {
@@ -150,9 +156,9 @@ func (c *protocolClient) ensureSentinelNode(ctx context.Context) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("启动 node Sentinel 失败: %w", err)
 	}
-	sc := bufio.NewScanner(stdout)
-	sc.Buffer(make([]byte, 1024*1024), 4*1024*1024)
-	n.sc = sc
+	n.msgs = make(chan nodeMsg, 1024)
+	n.readEnd = make(chan struct{})
+	go n.readLoop(stdout)
 	c.node = n
 	if _, err := n.readMsg(ctx, 8*time.Second); err != nil {
 		c.closeSentinelNode()
@@ -250,41 +256,79 @@ func (n *sentinelNode) writeMsg(v any) error {
 	if err != nil {
 		return err
 	}
+	line := append(b, '\n')
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	_, err = n.stdin.Write(append(b, '\n'))
-	return err
+	if n.stdin == nil {
+		return io.ErrClosedPipe
+	}
+	// 写 stdin 放到单独协程里限时：node 卡死（不读 stdin）时不能无限阻塞整个注册任务。
+	done := make(chan error, 1)
+	go func() {
+		_, werr := n.stdin.Write(line)
+		done <- werr
+	}()
+	select {
+	case werr := <-done:
+		return werr
+	case <-time.After(20 * time.Second):
+		n.kill()
+		return fmt.Errorf("写 node stdin 超时（node 可能已卡死）")
+	}
+}
+
+// kill 强杀 node 进程（不等待）；写/读超时后用来打破僵局。
+func (n *sentinelNode) kill() {
+	if n.cmd != nil && n.cmd.Process != nil {
+		_ = n.cmd.Process.Kill()
+	}
+}
+
+// readLoop 常驻读取 node 的 stdout：JSON 行投递到 msgs，非 JSON（console 输出等）忽略。
+// 只要这个协程在跑，node 的 stdout 管道就不会被写满。
+func (n *sentinelNode) readLoop(r io.Reader) {
+	defer close(n.readEnd)
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 1024*1024), 8*1024*1024)
+	for sc.Scan() {
+		line := append([]byte(nil), sc.Bytes()...)
+		var msg nodeMsg
+		if err := json.Unmarshal(line, &msg); err != nil {
+			continue
+		}
+		n.msgs <- msg
+	}
+	if err := sc.Err(); err != nil {
+		n.readErr = err
+	} else {
+		n.readErr = io.EOF
+	}
 }
 
 func (n *sentinelNode) readMsg(ctx context.Context, timeout time.Duration) (nodeMsg, error) {
-	type result struct {
-		msg nodeMsg
-		err error
+	// 先取已缓冲的消息（node 退出前可能已经把 ok/page_ok 写进 stdout）。
+	select {
+	case msg := <-n.msgs:
+		return msg, nil
+	default:
 	}
-	ch := make(chan result, 1)
-	go func() {
-		if n.sc.Scan() {
-			var msg nodeMsg
-			if err := json.Unmarshal(n.sc.Bytes(), &msg); err != nil {
-				ch <- result{err: fmt.Errorf("node 输出不是 JSON")}
-				return
-			}
-			ch <- result{msg: msg}
-			return
-		}
-		if err := n.sc.Err(); err != nil {
-			ch <- result{err: err}
-			return
-		}
-		ch <- result{err: io.EOF}
-	}()
 	tctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	select {
+	case msg := <-n.msgs:
+		return msg, nil
+	case <-n.readEnd:
+		select {
+		case msg := <-n.msgs:
+			return msg, nil
+		default:
+		}
+		if n.readErr != nil {
+			return nodeMsg{}, n.readErr
+		}
+		return nodeMsg{}, io.EOF
 	case <-tctx.Done():
 		return nodeMsg{}, tctx.Err()
-	case r := <-ch:
-		return r.msg, r.err
 	}
 }
 

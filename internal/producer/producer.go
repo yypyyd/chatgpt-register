@@ -53,6 +53,10 @@ const (
 	// 邮箱服务（Graph）连续 503 等临时错误达到该时长即放弃并自动停用该邮箱。
 	mailTempErrGiveUp = 30 * time.Second
 	maxLogLines       = 300
+	// jobHardTimeout 单个账号任务的硬超时兜底：正常最坏是 3 次换 IP × 8 分钟 + 收码，
+	// 超过这个时间还没返回说明某处卡死（如 Node 子进程管道僵死），强制按失败收尾并释放并发槽，
+	// 避免整批任务一直挂着「N 在跑」（2026-12-17 出现过 5 个号卡死 1.5 小时以上）。
+	jobHardTimeout = 35 * time.Minute
 )
 
 // openAI 验证码：6 位数字。
@@ -248,8 +252,11 @@ productionLoop:
 		}
 		wg.Add(1)
 		go func(mb models.Mailbox, email string, isMother bool) {
+			// sem 可能被「硬超时兜底」和正常返回各释放一次，用 Once 防重复 <-sem。
+			var semOnce sync.Once
+			releaseSem := func() { semOnce.Do(func() { <-sem }) }
 			defer wg.Done()
-			defer func() { <-sem }()
+			defer releaseSem()
 			defer func() {
 				p.releaseInflight(email)
 				p.updateProgress(gen)
@@ -266,6 +273,23 @@ productionLoop:
 				}
 			}()
 			p.updateProgress(gen)
+
+			// 硬超时兜底：produceOne 卡死时（Node 管道/网络调用不返回等）不可能永远占着并发槽——
+			// 到点强制按失败收尾、释放 inflight 与 sem，让编排循环能继续/收工。
+			jobDone := make(chan struct{})
+			defer close(jobDone)
+			go func() {
+				select {
+				case <-jobDone:
+				case <-time.After(jobHardTimeout):
+					p.logfGen(gen, "⏱ %s 单账号任务超过 %v 未返回（卡死），强制按失败处理并释放并发槽", mask(email), jobHardTimeout)
+					p.markFailed(gen, email)
+					p.setRegistrationFailed(email, fmt.Sprintf("注册流程超过 %v 未返回（卡死），已强制结束", jobHardTimeout), "")
+					p.releaseInflight(email)
+					releaseSem()
+					p.updateProgress(gen)
+				}
+			}()
 
 			if err := p.produceOne(ctx, cfg, mb, email, isMother, gen); err != nil {
 				if errors.Is(err, codexreg.ErrAccountTaken) {
