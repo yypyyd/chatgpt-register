@@ -530,3 +530,22 @@ Adobe 注册与 ChatGPT、Grok 完全隔离：独立数据表 `adobe_registratio
 **备注/风险**：协议版缺真实 Chrome 的 TLS/HTTP2 指纹与页面 JS/埋点（`caa-events`/`falco`），若低峰期实测拒率明显高于浏览器，可再加 uTLS 指纹或补埋点；默认 `muse_proto=0`（浏览器为主），开关在设置页。
 
 **影响范围**：`internal/musereg/proto.go`、`internal/museproducer/producer.go`、`static/settings.html`、README。
+
+### 2026-12-17 - Muse：全协议注册打通（register-completion 403 → 成功建号+激活+邀请）
+
+**问题**：全协议版 `restart/send-otp/confirm-otp` 都通，但 `register-completion` 一律 403 `registrationBlocked`（0/17，跨 JP/US 出口、跨时段），而同时段浏览器模式能过（#78/#80）。
+
+**根因（逐项排除）**：
+1. 缺浏览器 fetch 头（`Origin`/`sec-fetch-*`/`sec-ch-*`）→ `restart` 403；已补。
+2. Go 默认 TLS + HTTP/1.1 冒充 Chrome → 风控拒；改 **uTLS（`HelloChrome_Auto`）+ `http2.Transport`**（`protoTransport`：socks5 拨号 + uTLS 握手 + h2）。
+3. 请求过快（confirm→register-completion 同一秒）→ 加 `humanPause` 随机节奏（confirm→completion 10~14s，与抓包一致）。
+4. 少了 `wd/dpr/theme` 与 **`_fbp`** cookie（像素脚本写；浏览器 confirm-otp 起带上）→ 按抓包补（`_fbp=fb.1.<ms>.<10位随机>`）。
+5. 少了 `/api/auth/caa-events` 客户端漏斗事件（contactpoint_page_shown/focus/clicked、password_saving_start、registration_start、confirmation_start/next/success、birthday_start/next、create_attempt/success、login_success…）→ 按抓包结构重放（`caa`/`caaLoginEvent`/`caaRegState`/`caaConfirmState`）。
+6. 建号后缺 **OIDC bootstrap**：`POST auth.meta.com/hatch/session/bootstrap/`（form `frl_access_token`，Document 头 `sec-fetch-*`/`Origin`/`Referer`）→ 302 `/oidc/callback?code=` → 302 `muse.ai/` → 307 `/access/disclosure`。跳过它时 `auth/check` 200 `ok:true` 但 `/api/session` 一直 `none`、VM 不分配；补上后激活 ~15s 通过。
+7. `accept-tos` 后按浏览器加载 `GET /?activation_view=setup`，再轮询 `auth/check` + `/api/session`。
+
+**实测（#88 ReveloCorne5360@outlook.com，09:13:37–09:15:24，KDDI 出口）**：`register-completion` 200 → OIDC bootstrap 200 落地 `/access/disclosure` → accept-tos 200 → `auth/check 200 ok:true` + `session assigned vm=65febf65-…` → 邀请码 `4WASSA`、兑 `SSQFMW` 成功 → registered；导出 10 个 muse cookie（含 `hatch_sess`/`__Host-hatch_one_tap`/`hatch_native_auth_device`/`hatch_vml`/`datr`/`_fbp`）；用导出 cookie 在独立浏览器复核：`auth/check` 200 `ok:true`、`/api/session` `assigned vm=65febf65-…`。
+
+**限制/备注**：协议版只支持新号（`confirm-otp` 非 `completion_required` → 说明老邮箱已有 Meta 账号，报错提示关掉 `muse_proto` 用浏览器重登/补激活）；`#84`（中断）/`#85`（OIDC 400 时未回退）是修好前的半成品号（账号已建、未激活），可用浏览器模式重登补激活。风控仍是概率性的：`#87` 仍被 `registrationBlocked`（与浏览器同段被拒比例相当）。
+
+**影响范围**：`internal/musereg/proto.go`（uTLS/http2、`_fbp`、caa-events、OIDC bootstrap、activation_view、老号守卫、`humanPause`）、README。

@@ -3,6 +3,7 @@ package musereg
 import (
 	"encoding/json"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -62,8 +63,31 @@ func startNetCapture(page *rod.Page, path string, log func(string, ...any)) {
 				"type":    string(e.Type),
 				"headers": e.Request.Headers,
 			}
-			if e.Request.PostData != "" {
-				ent["post"] = clipStr(e.Request.PostData, 6000)
+			postData := e.Request.PostData
+			if postData == "" && len(e.Request.PostDataEntries) > 0 {
+				var sb strings.Builder
+				for _, pe := range e.Request.PostDataEntries {
+					if pe != nil {
+						sb.Write(pe.Bytes)
+					}
+				}
+				postData = sb.String()
+			}
+			if postData != "" {
+				ent["post"] = clipStr(postData, 6000)
+			} else if e.Request.HasPostData {
+				// sendBeacon（type=Ping）等请求的 body 不在 requestWillBeSent 里，单独取一次。
+				go func(id proto.NetworkRequestID, u string) {
+					if r, cerr := (proto.NetworkGetRequestPostData{RequestID: id}).Call(page); cerr == nil && r != nil && r.PostData != "" {
+						write(map[string]any{
+							"kind": "reqbody",
+							"t":    time.Now().Format("15:04:05.000"),
+							"id":   string(id),
+							"url":  u,
+							"body": clipStr(r.PostData, 6000),
+						})
+					}
+				}(e.RequestID, e.Request.URL)
 			}
 			write(ent)
 			return false

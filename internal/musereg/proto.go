@@ -3,10 +3,12 @@ package musereg
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -16,6 +18,10 @@ import (
 	"time"
 
 	"chatgpt-register/internal/proxyutil"
+
+	utls "github.com/refraction-networking/utls"
+	"golang.org/x/net/http2"
+	"golang.org/x/net/proxy"
 )
 
 // 目录：Muse 全协议注册（不经浏览器）。
@@ -68,16 +74,13 @@ func RegisterProto(ctx context.Context, in Input) (*Result, error) {
 	f := &protoFlow{in: in, jar: newProtoJar(), waterfall: newUUID(), res: res, identity: ident, referer: protoRefererHome}
 	logf(in, "本次账号: %s / %s %s / %s（出口 %s / 模式 proto）", in.Email, ident.First, ident.Last, ident.Birthday(), in.Country)
 
-	tr, err := proxyutil.Transport(in.Proxy)
-	if err != nil {
-		return nil, fmt.Errorf("%w: 代理格式错误: %v", ErrProxyUnreachable, err)
+	rt, closeRT, terr := protoTransport(in.Proxy)
+	if terr != nil {
+		return nil, fmt.Errorf("%w: %v", ErrProxyUnreachable, terr)
 	}
-	if tr == nil {
-		return nil, fmt.Errorf("%w: 代理为空", ErrProxyUnreachable)
-	}
-	defer tr.CloseIdleConnections()
+	defer closeRT()
 	f.client = &http.Client{
-		Transport: tr,
+		Transport: rt,
 		Timeout:   60 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse // 手动跟跳转：要记录每跳的 Set-Cookie 与最终 URL
@@ -111,6 +114,8 @@ func RegisterProto(ctx context.Context, in Input) (*Result, error) {
 	f.jar.ensure("wd", "929x917", ".muse.ai", "/")
 	f.jar.ensure("dpr", "1", ".muse.ai", "/")
 	f.jar.ensure("theme", themeVal, ".muse.ai", "/")
+	humanPause(ctx, 800, 2200)
+	_, _, _, _ = f.getJSON(ctx, "/api/consent/status")
 
 	// 2) restart：拿 CSRF（cookie hatch_native_auth_csrf = <token>.<sig>，header 只发 token 段）。
 	st, jr, raw, err := f.postJSON(ctx, "/api/auth/native/restart", map[string]any{}, f.nativeHeaders())
@@ -130,12 +135,24 @@ func RegisterProto(ctx context.Context, in Input) (*Result, error) {
 		return nil, fmt.Errorf("restart 没拿到 CSRF（HTTP %d）: %s", st, clipStr(trimFields(string(raw)), 160))
 	}
 	logf(in, "restart HTTP %d，CSRF 已就绪", st)
+	humanPause(ctx, 1300, 2600)
 	// 登录页加载时还会调一次 login-options（passkey 探测，无副作用）；照做以贴近浏览器行为。
 	if lst, _, _, lerr := f.postJSON(ctx, "/api/auth/native/login-options", map[string]any{}, f.nativeHeaders()); lerr != nil {
 		logf(in, "login-options 请求失败（忽略）: %v", lerr)
 	} else {
 		logf(in, "login-options HTTP %d", lst)
 	}
+	// 首页加载后浏览器上报「页面展示 / 输入框聚焦」漏斗事件，然后用户敲邮箱 → 点 Continue。
+	// 抓包（成功轨迹）：restart 后 ~1.7s 发 page_shown+focus；~5s 后发 continue_clicked，与 send-otp 同时。
+	f.caa(ctx,
+		caaLoginEvent("contactpoint_page_shown", "contactpoint_page_interaction", "login_manual", "contactpoint", map[string]any{"is_native": "1"}),
+		caaLoginEvent("contactpoint_focus", "contactpoint_page_interaction", "login_manual", "contactpoint", map[string]any{"is_native": "1"}),
+	)
+	humanPause(ctx, 3200, 6500)
+	contClicked := caaLoginEvent("contactpoint_continue_clicked", "contactpoint_page_interaction", "login_manual", "contactpoint", map[string]any{"is_native": "1"})
+	contClicked["contact_point_type"] = "EMAIL_ADDRESS"
+	f.caa(ctx, contClicked)
+	humanPause(ctx, 300, 900)
 
 	// 3) send-otp：发验证码邮件。
 	st, jr, raw, err = f.postJSON(ctx, "/api/auth/native/send-otp", map[string]any{
@@ -148,6 +165,12 @@ func RegisterProto(ctx context.Context, in Input) (*Result, error) {
 		return nil, protoRefusal(st, jr, string(raw), "send-otp")
 	}
 	logf(in, "send-otp HTTP %d：%s", st, clipStr(trimFields(string(raw)), 160))
+	humanPause(ctx, 1500, 3000)
+	f.caa(ctx,
+		caaLoginEvent("password_saving_start", "impression", "ntm", "otp", map[string]any{"is_native": "1", "is_checked": "1"}),
+		caaRegState("registration_start", "contactpoint", true, map[string]any{"is_native": "1", "flow_source": "server"}),
+		caaConfirmState("confirmation_start"),
+	)
 
 	// 4) 收码（沿用 producer 注入的邮箱收码回调）。
 	if in.WaitCode == nil {
@@ -159,8 +182,17 @@ func RegisterProto(ctx context.Context, in Input) (*Result, error) {
 	}
 	res.Code = strings.TrimSpace(code)
 	logf(in, "已收到验证码 %s", res.Code)
+	// FB 像素脚本（页面 JS）会给浏览器写 _fbp=fb.1.<毫秒>.<10位随机>；浏览器从 confirm-otp 起就带着它。
+	// 协议版不跑 JS，这里补一个同格式的随机值（= 全新浏览器的新 fbp）。
+	{
+		var fb [4]byte
+		_, _ = rand.Read(fb[:])
+		v := uint32(fb[0])<<24 | uint32(fb[1])<<16 | uint32(fb[2])<<8 | uint32(fb[3])
+		f.jar.ensure("_fbp", fmt.Sprintf("fb.1.%d.%d", time.Now().UnixMilli(), 1000000000+int(uint64(v)%9000000000)), ".muse.ai", "/")
+	}
 
 	// 5) confirm-otp：验码。返回 registration_state=completion_required 与 tos.content_version。
+	f.caa(ctx, caaConfirmState("confirmation_next"))
 	st, jr, raw, err = f.postJSON(ctx, "/api/auth/native/confirm-otp", map[string]any{
 		"otp_code":                        res.Code,
 		"remember_device":                 true,
@@ -181,6 +213,23 @@ func RegisterProto(ctx context.Context, in Input) (*Result, error) {
 	}
 	regState, _ := jr["registration_state"].(string)
 	logf(in, "confirm-otp HTTP %d（%s，tos=%s）", st, regState, tosVersion)
+	if regState != "" && regState != "completion_required" {
+		// 该邮箱已有 Meta 账号（重登/补激活场景）：全协议版只处理新号建号，
+		// 老号重登（选择已有 Meta 账号 → OIDC）请关掉 muse_proto，用浏览器模式。
+		return nil, fmt.Errorf("全协议模式只支持新号注册：该邮箱已有 Meta 账号（registration_state=%s），请关闭 muse_proto 改用浏览器模式重登/补激活", regState)
+	}
+	// 确认验证码后：浏览器先报 confirmation_success + birthday_start，再填完生日（birthday_next）
+	// 并点确认（create_attempt），才发 register-completion；总间隔约 10~14 秒（抓包实测）。
+	humanPause(ctx, 4000, 6500)
+	f.caa(ctx,
+		caaConfirmState("confirmation_success"),
+		caaRegState("birthday_start", "birthday", false, map[string]any{"is_native": "1"}),
+	)
+	humanPause(ctx, 4500, 7500)
+	f.caa(ctx,
+		caaRegState("birthday_next", "birthday", false, map[string]any{"is_native": "1"}),
+		caaRegState("create_attempt", "account_creation", true, map[string]any{"is_native": "1"}),
+	)
 
 	// 6) register-completion：建号。200 会 Set-Cookie hatch_sess / __Host-hatch_one_tap；
 	//    403 返回 {"type":"registrationBlocked",...} 就是风控拒绝。
@@ -198,12 +247,60 @@ func RegisterProto(ctx context.Context, in Input) (*Result, error) {
 		return nil, protoRefusal(st, jr, string(raw), "register-completion")
 	}
 	logf(in, "register-completion HTTP %d：建号成功（hatch_sess 已下发）", st)
-
-	// 7) 落地：跟首页跳转（/access/disclosure=ready；/access/waitlist；/access/verification）。
-	finalURL, status, html, err := f.getPage(ctx, "/")
-	if err != nil {
-		return nil, err
+	// 建号成功后浏览器上报 login_success / password_saving_opt_in / create_success（带用户 id）。
+	loginID := ""
+	if ams, ok := jr["auth_meta_session"].(map[string]any); ok {
+		loginID, _ = ams["frl_account_id"].(string)
 	}
+	humanPause(ctx, 3000, 5000)
+	loginSuccess := caaLoginEvent("login_success", "login_success", "ntm", "tos", map[string]any{
+		"is_native": "1", "login_source": "Registration", "login_credential_type": "new_account", "is_2fa": "false",
+	})
+	if loginID != "" {
+		loginSuccess["logged_in_identifier"] = loginID
+	}
+	createSuccess := caaRegState("create_success", "account_creation", true, map[string]any{"is_native": "1"})
+	if loginID != "" {
+		createSuccess["created_user_id"] = loginID
+	}
+	f.caa(ctx,
+		loginSuccess,
+		caaLoginEvent("password_saving_opt_in", "interaction", "ntm", "otp", map[string]any{"is_native": "1"}),
+		createSuccess,
+	)
+	humanPause(ctx, 1200, 2600)
+
+	// 7) OIDC bootstrap：浏览器建号后 POST auth.meta.com/hatch/session/bootstrap/（frl_access_token）
+	//    → 302 /oidc/callback?code= → 302 muse.ai/ → 307 /access/disclosure。这一步建立 Meta 会话；
+	//    后续工作区 VM 分配依赖它（实测跳过时 auth/check 已 200 但 /api/session 一直 status=none）。
+	//    跳转链终点就是落地页（/access/disclosure|waitlist|verification）。
+	var html string
+	bootstrapped := false
+	if ams, ok := jr["auth_meta_session"].(map[string]any); ok {
+		if token, _ := ams["frl_access_token"].(string); token != "" {
+			fu, st2, h2, berr := f.oauthBootstrap(ctx, token)
+			if berr != nil || st2 >= 400 {
+				if berr != nil {
+					logf(in, "OIDC bootstrap 失败（回退直接打开首页）: %v", berr)
+				} else {
+					logf(in, "OIDC bootstrap HTTP %d（%s），回退直接打开首页", st2, clipStr(trimFields(htmlText(h2)), 120))
+				}
+			} else {
+				bootstrapped = true
+				finalURL, status, html = fu, st2, h2
+				logf(in, "OIDC bootstrap HTTP %d（Meta 会话已建立，落地 %s）", st2, trimFields(fu))
+			}
+		}
+	}
+	if !bootstrapped {
+		// 兜底：直接跟首页跳转（/access/disclosure=ready；/access/waitlist；/access/verification）。
+		fu, st2, h2, gerr := f.getPage(ctx, "/")
+		if gerr != nil {
+			return nil, gerr
+		}
+		finalURL, status, html = fu, st2, h2
+	}
+	_ = status
 	landing, ltxt := protoLanding(finalURL, html)
 	res.Landing = landing
 	res.PageText = clipStr(ltxt, 80)
@@ -212,6 +309,7 @@ func RegisterProto(ctx context.Context, in Input) (*Result, error) {
 		f.referer = protoBaseName + "/access/disclosure"
 		// 落地页加载时浏览器还会调这两个（登记设备/检查准入），失败不致命。
 		_, _, _, _ = f.postJSON(ctx, "/api/auth/save-account", nil, nil)
+		_, _, _, _ = f.postJSON(ctx, "/api/auth/check", nil, nil)
 		logf(in, "已落地: ready（%s）", clipStr(ltxt, 60))
 	case "waitlist":
 		logf(in, "已落地: waitlist（%s）", clipStr(ltxt, 60))
@@ -224,6 +322,7 @@ func RegisterProto(ctx context.Context, in Input) (*Result, error) {
 		f.fillSession()
 		return res, nil
 	}
+	humanPause(ctx, 1500, 3500)
 
 	// 8) 点 disclosure 的 Continue：POST /api/hatch/accept-tos。
 	st, _, raw, err = f.postJSON(ctx, "/api/hatch/accept-tos", map[string]any{
@@ -243,6 +342,12 @@ func RegisterProto(ctx context.Context, in Input) (*Result, error) {
 		logf(in, "accept-tos HTTP %d（已接受条款，等待工作区激活）", st)
 	}
 	f.referer = protoRefererActivation
+	// 浏览器 accept-tos 后会打开 /?activation_view=setup（工作区设置页），随后 VM 分配、/api/session 变 assigned。
+	humanPause(ctx, 1500, 3500)
+	if _, _, _, aerr := f.getPage(ctx, "/?activation_view=setup"); aerr != nil {
+		logf(in, "打开 activation_view=setup 失败（忽略）: %v", aerr)
+	}
+	humanPause(ctx, 6000, 11000)
 
 	// 9) 工作区激活：轮询 auth/check（200 且 ok:true）与 session（status:"assigned" + vm_id）。
 	activated, detail := f.waitActivation(ctx)
@@ -386,6 +491,72 @@ func (f *protoFlow) getPageAbs(ctx context.Context, abs string) (string, int, st
 		return cur, resp.StatusCode, string(data), nil
 	}
 	return "", 0, "", fmt.Errorf("跳转次数过多")
+}
+
+// oauthBootstrap 复刻浏览器建号后的 OIDC 链：
+//
+//	POST https://auth.meta.com/hatch/session/bootstrap/  (form: frl_access_token=…, Origin: https://muse.ai)
+//	→ 302 auth.meta.com/oidc/callback/?code=… → 302 muse.ai/ → 307 /access/disclosure → 200。
+//
+// 返回最终 URL / 状态 / 正文（落地页）。Meta 会话建立与否影响后续工作区 VM 分配。
+func (f *protoFlow) oauthBootstrap(ctx context.Context, token string) (string, int, string, error) {
+	curURL := "https://auth.meta.com/hatch/session/bootstrap/"
+	method := http.MethodPost
+	var body io.Reader = strings.NewReader("frl_access_token=" + url.QueryEscape(token))
+	contentType := "application/x-www-form-urlencoded"
+	for hop := 0; hop < 12; hop++ {
+		req, err := http.NewRequestWithContext(ctx, method, curURL, body)
+		if err != nil {
+			return "", 0, "", err
+		}
+		req.Header.Set("User-Agent", protoUA)
+		req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8")
+		req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+		req.Header.Set("sec-ch-ua", `"Google Chrome";v="159", "Not/A)Brand";v="8", "Chromium";v="159"`)
+		req.Header.Set("sec-ch-ua-mobile", "?0")
+		req.Header.Set("sec-ch-ua-platform", `"Windows"`)
+		req.Header.Set("Upgrade-Insecure-Requests", "1")
+		// 浏览器表单导航（Document）实际带的头；auth.meta.com 可能校验 sec-fetch-*。
+		req.Header.Set("sec-fetch-dest", "document")
+		req.Header.Set("sec-fetch-mode", "navigate")
+		req.Header.Set("sec-fetch-site", "cross-site")
+		req.Header.Set("cache-control", "max-age=0")
+		req.Header.Set("priority", "u=0, i")
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		if method != http.MethodGet {
+			req.Header.Set("Origin", protoBaseName)
+			req.Header.Set("Referer", protoBaseName+"/")
+		}
+		if ck := f.jar.header(req.URL); ck != "" {
+			req.Header.Set("Cookie", ck)
+		}
+		resp, derr := f.client.Do(req)
+		if derr != nil {
+			return "", 0, "", fmt.Errorf("%w: %s %s: %v", ErrProxyUnreachable, method, curURL, derr)
+		}
+		f.jar.store(resp, req.URL)
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		resp.Body.Close()
+		if protoRedirects[resp.StatusCode] {
+			loc := strings.TrimSpace(resp.Header.Get("Location"))
+			if loc == "" {
+				return curURL, resp.StatusCode, string(data), nil
+			}
+			next, nerr := req.URL.Parse(loc)
+			if nerr != nil {
+				return "", 0, "", fmt.Errorf("OIDC 跳转地址无法解析: %q", loc)
+			}
+			curURL = next.String()
+			method = http.MethodGet
+			body = nil
+			contentType = ""
+			continue
+		}
+		return curURL, resp.StatusCode, string(data), nil
+	}
+	return "", 0, "", fmt.Errorf("OIDC 跳转次数过多")
 }
 
 // applyCommonHeaders 给 GET 请求加浏览器公共头。
@@ -690,6 +861,139 @@ func newUUID() string {
 	b[8] = (b[8] & 0x3f) | 0x80
 	return fmt.Sprintf("%s-%s-%s-%s-%s", hex.EncodeToString(b[0:4]), hex.EncodeToString(b[4:6]),
 		hex.EncodeToString(b[6:8]), hex.EncodeToString(b[8:10]), hex.EncodeToString(b[10:16]))
+}
+
+// ---------- 客户端漏斗事件（/api/auth/caa-events） ----------
+//
+// 抓包显示：真实浏览器在注册每一步都会用 sendBeacon 上报客户端漏斗事件（contactpoint_page_shown /
+// contactpoint_focus / contactpoint_continue_clicked / registration_flow_state(create_attempt 等) /
+// confirmation_flow_state / login_success / create_success …），带 waterfall_id 与 client_time_ms。
+// 全协议版不报这些时，Meta 的风控很可能认为「客户端根本没走流程」→ register-completion 403
+// registrationBlocked。这里按抓包结构（成功轨迹 #80）照发对应事件。
+
+func caaLoginEvent(name, category, flow, step string, extra map[string]any) map[string]any {
+	return map[string]any{
+		"table": "caa_login_client_events_rl", "event_name": name, "event_category": category,
+		"event_flow": flow, "event_step": step, "extra_client_data": extra,
+	}
+}
+
+// caaRegState 构造 acquisition 漏斗的 registration_flow_state 事件。
+func caaRegState(state, step string, withContactPoint bool, extra map[string]any) map[string]any {
+	e := map[string]any{
+		"table": "caa_acquisition_client_events_rl", "event_name": "registration_flow_state", "state": state,
+		"event_category": "registration_funnel", "event_step": step, "event_flow": "ntm",
+		"entry_point": "login_home", "extra_client_data": extra,
+	}
+	if withContactPoint {
+		e["contact_point_type"] = "EMAIL_ADDRESS"
+	}
+	return e
+}
+
+// caaConfirmState 构造 acquisition 漏斗的 confirmation_flow_state 事件。
+func caaConfirmState(state string) map[string]any {
+	return map[string]any{
+		"table": "caa_acquisition_client_events_rl", "event_name": "confirmation_flow_state", "state": state,
+		"event_category": "confirmation_funnel", "event_step": "confirmation", "contact_point_type": "EMAIL_ADDRESS",
+		"extra_client_data": map[string]any{"is_native": "1", "flow_source": "server"},
+		"event_flow":        "ntm", "entry_point": "login_home",
+	}
+}
+
+// caa 上报一批客户端事件（自动补 waterfall_id / client_time_ms；失败忽略）。
+func (f *protoFlow) caa(ctx context.Context, events ...map[string]any) {
+	if len(events) == 0 {
+		return
+	}
+	list := make([]map[string]any, 0, len(events))
+	for _, e := range events {
+		if e == nil {
+			continue
+		}
+		e["waterfall_id"] = f.waterfall
+		if _, ok := e["client_time_ms"]; !ok {
+			e["client_time_ms"] = time.Now().UnixMilli()
+		}
+		list = append(list, e)
+	}
+	if st, _, _, err := f.postJSON(ctx, "/api/auth/caa-events", map[string]any{"events": list}, nil); err != nil {
+		f.log("caa-events 上报失败（忽略）: %v", err)
+	} else if st >= 300 {
+		f.log("caa-events HTTP %d（忽略）", st)
+	}
+}
+
+// protoTransport 构造「像浏览器」的传输：socks5 渠道代理拨号 → uTLS（Chrome ClientHello）→ HTTP/2。
+//
+// 为什么必须这么做：Meta 的建号风控（register-completion）会看传输层指纹。用 Go 默认 TLS + HTTP/1.1
+// 冒充 Chrome 时，restart/send-otp/confirm-otp 都能过，但 register-completion 一律
+// 403 registrationBlocked（实测 0/13，跨 JP/US 出口、跨时段）；真实 Chrome 则能过。
+// 换成 uTLS 的 Chrome 指纹 + h2 后尽量与浏览器一致。http/https 代理不支持该路径时回退普通 transport（强制 h2）。
+func protoTransport(raw string) (http.RoundTripper, func(), error) {
+	u, err := url.Parse(proxyutil.Normalize(raw))
+	if err != nil {
+		return nil, nil, fmt.Errorf("代理格式错误: %w", err)
+	}
+	if u.Host == "" {
+		return nil, nil, fmt.Errorf("代理为空")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "socks5" || scheme == "socks5h" {
+		var auth *proxy.Auth
+		if u.User != nil {
+			pw, _ := u.User.Password()
+			auth = &proxy.Auth{User: u.User.Username(), Password: pw}
+		}
+		d, derr := proxy.SOCKS5("tcp", u.Host, auth, proxy.Direct)
+		if derr != nil {
+			return nil, nil, derr
+		}
+		cd, ok := d.(proxy.ContextDialer)
+		if !ok {
+			return nil, nil, fmt.Errorf("socks5 dialer 不支持 context")
+		}
+		h2t := &http2.Transport{
+			DialTLSContext: func(ctx context.Context, network, addr string, _ *tls.Config) (net.Conn, error) {
+				host, _, sperr := net.SplitHostPort(addr)
+				if sperr != nil {
+					host = addr
+				}
+				conn, cerr := cd.DialContext(ctx, network, addr)
+				if cerr != nil {
+					return nil, cerr
+				}
+				uconn := utls.UClient(conn, &utls.Config{ServerName: host, NextProtos: []string{"h2", "http/1.1"}}, utls.HelloChrome_Auto)
+				if herr := uconn.HandshakeContext(ctx); herr != nil {
+					_ = conn.Close()
+					return nil, herr
+				}
+				return uconn, nil
+			},
+		}
+		return h2t, func() {}, nil
+	}
+	tr, terr := proxyutil.Transport(raw)
+	if terr != nil {
+		return nil, nil, terr
+	}
+	if tr == nil {
+		return nil, nil, fmt.Errorf("代理为空")
+	}
+	tr.ForceAttemptHTTP2 = true
+	return tr, func() { tr.CloseIdleConnections() }, nil
+}
+
+// humanPause 在 [minMs, maxMs] 毫秒内随机停一下（模拟真人节奏；固定/过快的节奏也是风控特征）。
+func humanPause(ctx context.Context, minMs, maxMs int) {
+	if maxMs <= minMs {
+		sleepCtx(ctx, time.Duration(minMs)*time.Millisecond)
+		return
+	}
+	var b [2]byte
+	_, _ = rand.Read(b[:])
+	n := int(b[0])<<8 | int(b[1])
+	sleepCtx(ctx, time.Duration(minMs+n%(maxMs-minMs+1))*time.Millisecond)
 }
 
 // ---------- cookie jar ----------
