@@ -292,7 +292,7 @@ func (h *Handler) museZipEntries(c *gin.Context, name string, regs []models.Muse
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "完成压缩包失败"})
 		return
 	}
-	c.Header("Content-Disposition", `attachment; filename="`+name+"`")
+	c.Header("Content-Disposition", `attachment; filename="`+name+`"`)
 	c.Data(http.StatusOK, "application/zip", buf.Bytes())
 }
 
