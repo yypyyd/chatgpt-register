@@ -549,3 +549,17 @@ Adobe 注册与 ChatGPT、Grok 完全隔离：独立数据表 `adobe_registratio
 **限制/备注**：协议版只支持新号（`confirm-otp` 非 `completion_required` → 说明老邮箱已有 Meta 账号，报错提示关掉 `muse_proto` 用浏览器重登/补激活）；`#84`（中断）/`#85`（OIDC 400 时未回退）是修好前的半成品号（账号已建、未激活），可用浏览器模式重登补激活。风控仍是概率性的：`#87` 仍被 `registrationBlocked`（与浏览器同段被拒比例相当）。
 
 **影响范围**：`internal/musereg/proto.go`（uTLS/http2、`_fbp`、caa-events、OIDC bootstrap、activation_view、老号守卫、`humanPause`）、README。
+
+### 2026-12-17 - Muse：全协议支持老号重登/补激活（失败记录重试不再报错）
+
+**问题**：失败记录过了「失败重试冷却」（`retry_cooldown_min`，默认 30 分钟，与 ChatGPT 等渠道同一套 `claimTargets` 逻辑）会被重新取来重试；但 Muse 的失败可能是「Meta 账号已建、只是没激活/被 challenge/中断」，此时邮箱已有 Meta 账号 → `confirm-otp` 返回 `account_selection_required`，全协议版原有守卫直接报错。
+
+**修复**：按 Meta 的三种老号形态分别处理：
+1. `confirm-otp` → `account_selection_required`（带 `accounts[]`，= 浏览器「Continue with your Meta Account」选择页）→ 取 `accounts[0].account_id` → `POST /api/auth/native/select-account`（返回 `{redirect_to,auth_meta_session}` 或 `{redirected,url}`）→ OIDC bootstrap → 落地。
+2. `send-otp` → `has_muse_account=true` 且 `confirm-otp` 无 `registration_state`、直接返回 `auth_meta_session` → 跳过建号，直接 OIDC bootstrap → 落地。
+3. 落地若在应用根路径 `https://muse.ai/`（已激活号重登，HTML 只有 `<title>Muse</title>`）→ `protoLanding` 判 ready；`accept-tos` 403 忽略；继续激活验收/邀请。
+新增 `completeAndLand` / `landViaToken` / `protoFirstAccountID`，`oauthBootstrap` 的 Document 头（`sec-fetch-*`）修复 bootstrap 400。
+
+**实测**：`#85`（建号成功但 bootstrap 400 未激活）→ `select-account` 老号重登 → `auth/check ok` + `session assigned vm=7cb1a4f8-…` → registered，邀请码 `09ANZA`；`#84`（被中断的半成品号）→ 直接 token 重登 → 根路径 ready → `accept-tos` 403（已接受）→ `session assigned vm=cbc536c5-…` → registered，邀请码 `KCIGF9` → 兑 `09ANZA`。两号导出 cookie 在独立浏览器复核：`auth/check` 200 `ok:true`、`/api/session` assigned（`#85` 无 `__Host-hatch_one_tap` 也正常，该 cookie 仅 one-tap 便捷用）。
+
+**影响范围**：`internal/musereg/proto.go`（老号重登三形态、`protoLanding` 根路径、`oauthBootstrap` 头）、README。

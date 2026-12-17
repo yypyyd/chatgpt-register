@@ -213,92 +213,77 @@ func RegisterProto(ctx context.Context, in Input) (*Result, error) {
 	}
 	regState, _ := jr["registration_state"].(string)
 	logf(in, "confirm-otp HTTP %d（%s，tos=%s）", st, regState, tosVersion)
-	if regState != "" && regState != "completion_required" {
-		// 该邮箱已有 Meta 账号（重登/补激活场景）：全协议版只处理新号建号，
-		// 老号重登（选择已有 Meta 账号 → OIDC）请关掉 muse_proto，用浏览器模式。
-		return nil, fmt.Errorf("全协议模式只支持新号注册：该邮箱已有 Meta 账号（registration_state=%s），请关闭 muse_proto 改用浏览器模式重登/补激活", regState)
+	if regState != "completion_required" {
+		// 老号/选择账号等非建号状态：打印响应体（截断）便于适配。
+		logf(in, "confirm-otp 响应: %s", clipStr(trimFields(string(raw)), 700))
 	}
-	// 确认验证码后：浏览器先报 confirmation_success + birthday_start，再填完生日（birthday_next）
-	// 并点确认（create_attempt），才发 register-completion；总间隔约 10~14 秒（抓包实测）。
-	humanPause(ctx, 4000, 6500)
-	f.caa(ctx,
-		caaConfirmState("confirmation_success"),
-		caaRegState("birthday_start", "birthday", false, map[string]any{"is_native": "1"}),
-	)
-	humanPause(ctx, 4500, 7500)
-	f.caa(ctx,
-		caaRegState("birthday_next", "birthday", false, map[string]any{"is_native": "1"}),
-		caaRegState("create_attempt", "account_creation", true, map[string]any{"is_native": "1"}),
-	)
-
-	// 6) register-completion：建号。200 会 Set-Cookie hatch_sess / __Host-hatch_one_tap；
-	//    403 返回 {"type":"registrationBlocked",...} 就是风控拒绝。
-	st, jr, raw, err = f.postJSON(ctx, "/api/auth/native/register-completion", map[string]any{
-		"date_of_birth":       res.Birthday,
-		"first_name":          res.First,
-		"last_name":           res.Last,
-		"tos_content_version": tosVersion,
-		"remember_device":     true,
-	}, f.nativeHeaders())
-	if err != nil {
-		return nil, err
-	}
-	if st >= 400 {
-		return nil, protoRefusal(st, jr, string(raw), "register-completion")
-	}
-	logf(in, "register-completion HTTP %d：建号成功（hatch_sess 已下发）", st)
-	// 建号成功后浏览器上报 login_success / password_saving_opt_in / create_success（带用户 id）。
-	loginID := ""
-	if ams, ok := jr["auth_meta_session"].(map[string]any); ok {
-		loginID, _ = ams["frl_account_id"].(string)
-	}
-	humanPause(ctx, 3000, 5000)
-	loginSuccess := caaLoginEvent("login_success", "login_success", "ntm", "tos", map[string]any{
-		"is_native": "1", "login_source": "Registration", "login_credential_type": "new_account", "is_2fa": "false",
-	})
-	if loginID != "" {
-		loginSuccess["logged_in_identifier"] = loginID
-	}
-	createSuccess := caaRegState("create_success", "account_creation", true, map[string]any{"is_native": "1"})
-	if loginID != "" {
-		createSuccess["created_user_id"] = loginID
-	}
-	f.caa(ctx,
-		loginSuccess,
-		caaLoginEvent("password_saving_opt_in", "interaction", "ntm", "otp", map[string]any{"is_native": "1"}),
-		createSuccess,
-	)
-	humanPause(ctx, 1200, 2600)
-
-	// 7) OIDC bootstrap：浏览器建号后 POST auth.meta.com/hatch/session/bootstrap/（frl_access_token）
-	//    → 302 /oidc/callback?code= → 302 muse.ai/ → 307 /access/disclosure。这一步建立 Meta 会话；
-	//    后续工作区 VM 分配依赖它（实测跳过时 auth/check 已 200 但 /api/session 一直 status=none）。
-	//    跳转链终点就是落地页（/access/disclosure|waitlist|verification）。
 	var html string
-	bootstrapped := false
+	token := ""
 	if ams, ok := jr["auth_meta_session"].(map[string]any); ok {
-		if token, _ := ams["frl_access_token"].(string); token != "" {
-			fu, st2, h2, berr := f.oauthBootstrap(ctx, token)
-			if berr != nil || st2 >= 400 {
-				if berr != nil {
-					logf(in, "OIDC bootstrap 失败（回退直接打开首页）: %v", berr)
-				} else {
-					logf(in, "OIDC bootstrap HTTP %d（%s），回退直接打开首页", st2, clipStr(trimFields(htmlText(h2)), 120))
-				}
-			} else {
-				bootstrapped = true
-				finalURL, status, html = fu, st2, h2
-				logf(in, "OIDC bootstrap HTTP %d（Meta 会话已建立，落地 %s）", st2, trimFields(fu))
-			}
-		}
+		token, _ = ams["frl_access_token"].(string)
 	}
-	if !bootstrapped {
-		// 兜底：直接跟首页跳转（/access/disclosure=ready；/access/waitlist；/access/verification）。
-		fu, st2, h2, gerr := f.getPage(ctx, "/")
-		if gerr != nil {
-			return nil, gerr
+	switch {
+	case regState == "account_selection_required":
+		// 该邮箱已有 Meta 账号（老号重登 / 补激活）：Meta 返回 accounts 列表，对应浏览器里的
+		// 「Continue with your Meta Account」选择页。选第一个账号 → POST select-account
+		// → 跟返回的跳转 URL（OIDC）→ 落地。之后与老号重登一致（disclosure / verification / …）。
+		accID := protoFirstAccountID(jr)
+		if accID == "" {
+			return nil, fmt.Errorf("老邮箱需要选择已有 Meta 账号，但响应里没有 accounts: %s", clipStr(trimFields(string(raw)), 200))
+		}
+		logf(in, "该邮箱已有 Meta 账号（account_selection_required）→ 选账号 %s 走重登/补激活", accID)
+		sst, sjr, sraw, serr := f.postJSON(ctx, "/api/auth/native/select-account", map[string]any{"account_id": accID}, f.nativeHeaders())
+		if serr != nil {
+			return nil, serr
+		}
+		if sst >= 400 {
+			return nil, protoRefusal(sst, sjr, string(sraw), "select-account")
+		}
+		redirURL, _ := sjr["url"].(string)
+		logf(in, "select-account 响应: %s", clipStr(trimFields(string(sraw)), 260))
+		if redirURL == "" {
+			// 另一种响应形态（与 register-completion 成功同形）：{"redirect_to":"/","auth_meta_session":{…}}
+			// → 用返回的 frl_access_token 走 OIDC bootstrap → 落地。
+			if ams, ok := sjr["auth_meta_session"].(map[string]any); ok {
+				token, _ = ams["frl_access_token"].(string)
+			}
+			if token == "" {
+				return nil, fmt.Errorf("select-account 既没跳转也没返回会话（HTTP %d）: %s", sst, clipStr(trimFields(string(sraw)), 200))
+			}
+			fu, st2, h2, lerr := f.landViaToken(ctx, token)
+			if lerr != nil {
+				return nil, lerr
+			}
+			finalURL, status, html = fu, st2, h2
+			logf(in, "老号重登完成（落地 %s）", trimFields(fu))
+			break
+		}
+		logf(in, "select-account HTTP %d，跟跳转 %s…", sst, clipStr(redirURL, 80))
+		fu, st2, h2, ferr := f.getPageAbs(ctx, redirURL)
+		if ferr != nil {
+			return nil, ferr
 		}
 		finalURL, status, html = fu, st2, h2
+		logf(in, "老号重登跳转完成（HTTP %d，落地 %s）", st2, trimFields(fu))
+	case regState == "" || regState == "completion_required":
+		if token != "" && regState == "" {
+			// 老号（has_muse_account=true）：验证码后直接返回登录完成（redirect_to + auth_meta_session），
+			// 与建号成功同形 → 走 OIDC bootstrap → 落地（不再走 register-completion）。
+			logf(in, "该邮箱已有 Meta 账号，验证码直接登录完成 → 走 OIDC bootstrap")
+			fu, st2, h2, lerr := f.landViaToken(ctx, token)
+			if lerr != nil {
+				return nil, lerr
+			}
+			finalURL, status, html = fu, st2, h2
+			break
+		}
+		fu, st2, h2, cerr := f.completeAndLand(ctx, jr, tosVersion)
+		if cerr != nil {
+			return nil, cerr
+		}
+		finalURL, status, html = fu, st2, h2
+	default:
+		return nil, fmt.Errorf("未识别的 confirm-otp 状态: %s（%s）", regState, clipStr(trimFields(string(raw)), 200))
 	}
 	_ = status
 	landing, ltxt := protoLanding(finalURL, html)
@@ -491,6 +476,110 @@ func (f *protoFlow) getPageAbs(ctx context.Context, abs string) (string, int, st
 		return cur, resp.StatusCode, string(data), nil
 	}
 	return "", 0, "", fmt.Errorf("跳转次数过多")
+}
+
+// completeAndLand 是新号在 confirm-otp（completion_required）之后的收尾：
+// 报 birthday/create_attempt 漏斗事件 → register-completion 建号 → 报 login_success/create_success →
+// OIDC bootstrap 建立 Meta 会话 → 跟随跳转拿到落地页（/access/disclosure 等）。
+func (f *protoFlow) completeAndLand(ctx context.Context, jr map[string]any, tosVersion string) (string, int, string, error) {
+	in := f.in
+	res := f.res
+	// 确认验证码后：浏览器先报 confirmation_success + birthday_start，再填完生日（birthday_next）
+	// 并点确认（create_attempt），才发 register-completion；总间隔约 10~14 秒（抓包实测）。
+	humanPause(ctx, 4000, 6500)
+	f.caa(ctx,
+		caaConfirmState("confirmation_success"),
+		caaRegState("birthday_start", "birthday", false, map[string]any{"is_native": "1"}),
+	)
+	humanPause(ctx, 4500, 7500)
+	f.caa(ctx,
+		caaRegState("birthday_next", "birthday", false, map[string]any{"is_native": "1"}),
+		caaRegState("create_attempt", "account_creation", true, map[string]any{"is_native": "1"}),
+	)
+
+	// 6) register-completion：建号。200 会 Set-Cookie hatch_sess / __Host-hatch_one_tap；
+	//    403 返回 {"type":"registrationBlocked",...} 就是风控拒绝。
+	st, jr2, raw, err := f.postJSON(ctx, "/api/auth/native/register-completion", map[string]any{
+		"date_of_birth":       res.Birthday,
+		"first_name":          res.First,
+		"last_name":           res.Last,
+		"tos_content_version": tosVersion,
+		"remember_device":     true,
+	}, f.nativeHeaders())
+	if err != nil {
+		return "", 0, "", err
+	}
+	if st >= 400 {
+		return "", 0, "", protoRefusal(st, jr2, string(raw), "register-completion")
+	}
+	logf(in, "register-completion HTTP %d：建号成功（hatch_sess 已下发）", st)
+	// 建号成功后浏览器上报 login_success / password_saving_opt_in / create_success（带用户 id）。
+	loginID := ""
+	if ams, ok := jr2["auth_meta_session"].(map[string]any); ok {
+		loginID, _ = ams["frl_account_id"].(string)
+	}
+	humanPause(ctx, 3000, 5000)
+	loginSuccess := caaLoginEvent("login_success", "login_success", "ntm", "tos", map[string]any{
+		"is_native": "1", "login_source": "Registration", "login_credential_type": "new_account", "is_2fa": "false",
+	})
+	if loginID != "" {
+		loginSuccess["logged_in_identifier"] = loginID
+	}
+	createSuccess := caaRegState("create_success", "account_creation", true, map[string]any{"is_native": "1"})
+	if loginID != "" {
+		createSuccess["created_user_id"] = loginID
+	}
+	f.caa(ctx,
+		loginSuccess,
+		caaLoginEvent("password_saving_opt_in", "interaction", "ntm", "otp", map[string]any{"is_native": "1"}),
+		createSuccess,
+	)
+	humanPause(ctx, 1200, 2600)
+
+	// 7) OIDC bootstrap：浏览器建号后 POST auth.meta.com/hatch/session/bootstrap/（frl_access_token）
+	//    → 302 /oidc/callback?code= → 302 muse.ai/ → 307 /access/disclosure。这一步建立 Meta 会话；
+	//    后续工作区 VM 分配依赖它（实测跳过时 auth/check 已 200 但 /api/session 一直 status=none）。
+	//    跳转链终点就是落地页（/access/disclosure|waitlist|verification）。
+	token := ""
+	if ams, ok := jr2["auth_meta_session"].(map[string]any); ok {
+		token, _ = ams["frl_access_token"].(string)
+	}
+	return f.landViaToken(ctx, token)
+}
+
+// landViaToken 用 frl_access_token 走 OIDC bootstrap 建立 Meta 会话并拿到落地页；
+// 失败/无 token 时回退直接打开首页跟随跳转（/access/disclosure|waitlist|verification）。
+func (f *protoFlow) landViaToken(ctx context.Context, token string) (string, int, string, error) {
+	if token != "" {
+		fu, st2, h2, berr := f.oauthBootstrap(ctx, token)
+		if berr == nil && st2 < 400 {
+			f.log("OIDC bootstrap HTTP %d（Meta 会话已建立，落地 %s）", st2, trimFields(fu))
+			return fu, st2, h2, nil
+		}
+		if berr != nil {
+			f.log("OIDC bootstrap 失败（回退直接打开首页）: %v", berr)
+		} else {
+			f.log("OIDC bootstrap HTTP %d（%s），回退直接打开首页", st2, clipStr(trimFields(htmlText(h2)), 120))
+		}
+	}
+	fu, st2, h2, gerr := f.getPage(ctx, "/")
+	if gerr != nil {
+		return "", 0, "", gerr
+	}
+	return fu, st2, h2, nil
+}
+
+// protoFirstAccountID 从 confirm-otp 的 account_selection_required 响应里取第一个 account_id。
+func protoFirstAccountID(jr map[string]any) string {
+	accs, _ := jr["accounts"].([]any)
+	for _, a := range accs {
+		if m, ok := a.(map[string]any); ok {
+			if id, _ := m["account_id"].(string); id != "" {
+				return id
+			}
+		}
+	}
+	return ""
 }
 
 // oauthBootstrap 复刻浏览器建号后的 OIDC 链：
@@ -837,6 +926,11 @@ func protoLanding(finalURL, html string) (string, string) {
 		return "login", txt
 	}
 	if strings.Contains(low, "get started with muse") {
+		return "ready", txt
+	}
+	// 老号重登（之前已走过 disclosure）会直接进应用根路径：HTML 只剩 <title>Muse</title>，正文靠 JS 渲染。
+	// 这时 URL 是 https://muse.ai/ 且不是登录/等待名单/验证页 → 视为 ready（继续走激活验收/邀请）。
+	if (u == "https://muse.ai/" || u == "https://muse.ai") && txt != "" {
 		return "ready", txt
 	}
 	return "unknown", txt
