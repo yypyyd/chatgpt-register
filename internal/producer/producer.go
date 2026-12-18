@@ -327,6 +327,16 @@ func (p *Producer) nextJob(cfg Config) (models.Mailbox, string, bool, bool, bool
 	defer p.claimMu.Unlock()
 
 	cooling := false
+	// 临时邮箱自动模式（temp_mail_auto=1）：每开一个新任务就新建一个一次性临时地址。
+	// 失败不回池重试——下次会再生成新地址；临时邮箱不走 +别名裂变（每个地址只有自己的收件 JWT）。
+	if p.tempMailAuto() {
+		if mb, err := p.newTempMailbox(); err == nil {
+			p.markInflight(mb.Email, mb.ID)
+			return mb, mb.Email, true, true, false
+		} else {
+			p.logf("⚠ 临时邮箱自动创建失败（回退邮箱池）: %v", err)
+		}
+	}
 	var mailboxes []models.Mailbox
 	if err := p.db.Where("status = ?", "verified").Order("id asc").Find(&mailboxes).Error; err != nil {
 		return models.Mailbox{}, "", false, false, false
@@ -363,6 +373,9 @@ func (p *Producer) nextJob(cfg Config) (models.Mailbox, string, bool, bool, bool
 		if !p.isRegistered(mb.Email) {
 			continue
 		}
+		if isTempMailbox(mb) {
+			continue // 临时邮箱不做 +别名裂变（子号需要单独的新地址）
+		}
 		if p.fissionCount(mb) >= cfg.FissionCount {
 			continue
 		}
@@ -377,6 +390,29 @@ func (p *Producer) nextJob(cfg Config) (models.Mailbox, string, bool, bool, bool
 		return mb, alias, false, true, false
 	}
 	return models.Mailbox{}, "", false, false, cooling
+}
+
+// tempMailAuto 是否开启「临时邮箱自动注册」（系统设置 temp_mail_auto）。
+func (p *Producer) tempMailAuto() bool {
+	switch strings.ToLower(strings.TrimSpace(p.getSetting("temp_mail_auto"))) {
+	case "1", "true", "on", "yes":
+		return true
+	}
+	return false
+}
+
+// isTempMailbox 判断邮箱是否为临时邮箱（Provider=temp-mail 或 ClientID 是 API 基址）。
+func isTempMailbox(mb models.Mailbox) bool {
+	return mailfetch.IsTempMail(mailfetch.Account{
+		Email: mb.Email, ClientID: mb.ClientID, RefreshToken: mb.RefreshToken,
+		Password: mb.Password, Provider: mb.Provider,
+	})
+}
+
+// newTempMailbox 调临时邮箱 API 新建一个随机地址并入库（Provider=temp-mail、verified），
+// 供本次注册当母号使用（实现见 prodcore.NewTempMailbox，各渠道共用）。
+func (p *Producer) newTempMailbox() (models.Mailbox, error) {
+	return prodcore.NewTempMailbox(p.db, p.getSetting, "临时邮箱（自动）")
 }
 
 // produceOne 完整生产一个账号：注册 ChatGPT → 保存账号凭据 → 入库。
@@ -564,7 +600,7 @@ func (p *Producer) fetchCode(ctx context.Context, mb models.Mailbox, since time.
 }
 
 func (p *Producer) pollCode(ctx context.Context, mb models.Mailbox, since time.Time, timeout, interval time.Duration) (string, error) {
-	acc := mailfetch.Account{Email: mb.Email, ClientID: mb.ClientID, RefreshToken: mb.RefreshToken}
+	acc := mailfetch.Account{Email: mb.Email, ClientID: mb.ClientID, RefreshToken: mb.RefreshToken, Password: mb.Password, Provider: mb.Provider}
 	pollCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	var listErr, bodyErr error

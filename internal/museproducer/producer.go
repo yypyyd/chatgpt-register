@@ -172,11 +172,31 @@ func (p *Producer) claimTargets(count int) ([]models.MuseRegistration, bool, err
 		Where("(status <> ? OR updated_at > ?) OR "+deadCond, append([]any{"register_failed", cutoff}, deadArgs...)...)
 
 	started := make([]models.MuseRegistration, 0, count)
+	// 临时邮箱：Meta 对一次性邮箱域名风控很严（2026-12-18 实测：临时邮箱 4/4 被 registrationBlocked，
+	// 同时段 Outlook 对照 2 次里 1 次成功），所以 Muse 默认不走临时邮箱（连池里的临时邮箱也会被跳过），
+	// 除非单独显式打开 muse_temp_mail=1 才允许自动新建临时地址。
+	if p.SettingOn("muse_temp_mail") {
+		for i := 0; i < count; i++ {
+			mb, terr := p.NewTempMailbox("临时邮箱（自动）")
+			if terr != nil {
+				break
+			}
+			reg, cerr := p.claimOne(mb.Email, mb.ID, fmt.Sprintf("临时邮箱 #%d，自动读取验证码", mb.ID))
+			if cerr != nil {
+				return started, false, cerr
+			}
+			started = append(started, *reg)
+		}
+		if len(started) > 0 {
+			return started, false, nil
+		}
+	}
 	// 优先用已注册 ChatGPT 账号（其邮箱已在邮箱池且可读验证码）。
 	// 只取母号：裂变号是 +别名 邮箱，Muse 视作同一邮箱，不能用来注册。
 	var accounts []models.Registration
 	if err := p.db.
 		Where("status = ? AND mailbox_id <> 0 AND is_mother = ?", "registered", true).
+		Where("mailbox_id NOT IN (?)", p.db.Model(&models.Mailbox{}).Select("id").Where("provider = ?", "temp-mail")).
 		Where("email NOT IN (?)", blocked).
 		Order("id asc").
 		Limit(count).
@@ -196,6 +216,7 @@ func (p *Producer) claimTargets(count int) ([]models.MuseRegistration, bool, err
 		var mailboxes []models.Mailbox
 		if err := p.db.
 			Where("status = ?", "verified").
+			Where("COALESCE(provider, '') <> ?", "temp-mail").
 			Where("email NOT IN (?)", blocked).
 			Order("id asc").
 			Limit(count - len(started)).
@@ -814,7 +835,7 @@ func (p *Producer) fetchCode(ctx context.Context, id, mailboxID uint, since time
 	if err := p.db.First(&mb, mailboxID).Error; err != nil {
 		return "", fmt.Errorf("读取邮箱凭据失败: %w", err)
 	}
-	acc := mailfetch.Account{Email: mb.Email, ClientID: mb.ClientID, RefreshToken: mb.RefreshToken}
+	acc := mailfetch.Account{Email: mb.Email, ClientID: mb.ClientID, RefreshToken: mb.RefreshToken, Password: mb.Password, Provider: mb.Provider}
 	target := strings.ToLower(strings.TrimSpace(email))
 	deadline := time.Now().Add(codePollTimeout)
 	p.appendLog(id, "开始自动读取 Muse 邮件验证码")
@@ -870,7 +891,7 @@ func (p *Producer) codeMailTime(ctx context.Context, mailboxID uint, email, code
 	if err := p.db.First(&mb, mailboxID).Error; err != nil {
 		return time.Time{}
 	}
-	acc := mailfetch.Account{Email: mb.Email, ClientID: mb.ClientID, RefreshToken: mb.RefreshToken}
+	acc := mailfetch.Account{Email: mb.Email, ClientID: mb.ClientID, RefreshToken: mb.RefreshToken, Password: mb.Password, Provider: mb.Provider}
 	target := strings.ToLower(strings.TrimSpace(email))
 	roundCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()

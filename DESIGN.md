@@ -585,3 +585,25 @@ Adobe 注册与 ChatGPT、Grok 完全隔离：独立数据表 `adobe_registratio
 - `internal/producer/producer.go`：`run()` 每个任务加 `jobHardTimeout = 35min` 硬超时兜底，到点强制按失败收尾、释放 inflight 与并发槽（`sem` 用 `sync.Once` 防重复释放），编排循环不会再永远「N 在跑」。
 **验证**：重建重启后跑 count=2：`#422 VickieFox4760`、`#421 LauraRodriguez4497` 均注册成功（14:50:13 / 14:50:27），node 进程自动退出无残留；5 个卡死记录已是 `register_failed`（可重试，均未建到号），无 `registering` 残留。
 **影响范围**：`internal/codexreg/sentinel_node.go`、`internal/producer/producer.go`、DESIGN。
+
+### 2026-12-18 - 临时邮箱注册（Cloudflare cloudflare_temp_email，GPT 自动模式 + 邮箱管理批量生成）
+
+**背景**：用户已在 Cloudflare 上部署临时邮箱 Worker（`cloudflare-temp-email-101792` → `https://temp-email-api.101792.xyz`，收件域名 101792.xyz / 958408.xyz / 2607001~2607006.xyz 等 8 个；另有 `cloudflare-temp-email-745862` → `https://temp-email-api.745862.lat` 与 `mail-catcher`）。要能用临时邮箱地址注册，省掉 Outlook 邮箱池。
+**API（v1.7.0，已实测）**：`POST /api/new_address {name,domain,enablePrefix:true}` → `{jwt,address,password,address_id}`（JWT 永久有效，作为该地址收信凭据）；`GET /api/mails?limit=&offset=`（`Authorization: Bearer <jwt>`）→ `{results:[{id,message_id,source,address,raw,created_at}],count}`，`raw` 为完整 RFC822 原文；`GET /api/settings`（Bearer）验 JWT；`GET /open_api/settings` 拿域名列表。
+
+**实现**：
+- 新增 `internal/tempmail`：API 客户端（NewAddress/List/Verify/Domains）+ raw MIME 尽力解析（Subject/From、base64/quoted-printable/multipart、RFC2047 解码）+ 验证码提取 `ExtractCode`（code/验证码/verification 附近 6 位 → 独立 6 位）；单测覆盖。
+- `internal/mailfetch`：`IsTempMail`（Provider=temp-mail 或 ClientID 是 http(s) 基址 + RefreshToken=JWT）；`ListMessages/GetMessage/Verify` 走临时邮箱分支 —— 所有渠道与邮箱管理"取件"自动可用（各生产者 Account 构造补上 Password/Provider 透传）。
+- `internal/handlers/mailbox.go`：`POST /api/mailboxes/temp-mail {count,domain?,note?}` 批量生成随机地址入库（`Provider=temp-mail`、`ClientID=API 基址`、`RefreshToken=JWT`、`Status=verified`）；邮箱管理页新增「生成临时邮箱」按钮。
+- `internal/producer/producer.go`（GPT）：`temp_mail_auto=1` 时 `nextJob` 每个新任务自动新建一个一次性临时地址当母号（失败不重试，下次再新建）；Pass 2 裂变跳过临时邮箱（每个地址只有自己的收件 JWT，不做 +别名）；收码 Account 补 Provider/Password。
+- **全渠道**：`internal/prodcore/tempmail.go` 抽公共 `NewTempMailbox` / `TempMailAuto`；Grok / Adobe / Leonardo / Lovart / Devin / Muse 的 `claimTargets` 在 `temp_mail_auto=1` 时同样先新建临时地址再 `claimOne`（创建失败回退普通邮箱池）。这些渠道本来只取母号（不做 +别名裂变），所以每个临时地址=一个号。
+- `static/settings.html`：新增「临时邮箱」卡：`temp_mail_api`、`temp_mail_domain`（留空用服务默认域名）、`temp_mail_auto` 开关（load/save 已接）。
+
+**实测**：设置 `temp_mail_api=https://temp-email-api.101792.xyz`、`temp_mail_domain=101792.xyz`、`temp_mail_auto=1` → GPT 批次 count=2：自动建临时地址 #284/#285 → OpenAI 验证码正常送达临时邮箱并被读取（12:15:42/12:15:58 验证码通过）→ 两个号都注册成功（`#438 tmpmham215sohm@101792.xyz`、`#439 tmposzg2f259ov@101792.xyz`，12:16:13 / 12:16:36）。邮箱管理「生成临时邮箱」2 个也成功（#282/#283），`/api/mailboxes/:id/messages` 正常取件。
+
+**多 Worker / 多域名（严格按填写）**：`temp_mail_api`、`temp_mail_domain` 均支持逗号/空格分隔多个值，**填了哪些就只用哪些**：`Endpoints` 只用填写的 API；填写的域名必须属于该 Worker 的可用域名列表（否则跳过该 Worker），**不会自动补上 Worker 的默认域名**；域名留空 = 不指定域名、交给 Worker 按它的默认域名分配；`NewAddressAny` 随机打乱 (API,域名) 组合逐个尝试、失败换下一个；地址入库时 `ClientID` 记实际成功的 API。设置：`temp_mail_api=https://temp-email-api.101792.xyz`（只用 101792 这个 Worker）、`temp_mail_domain=101792.xyz`。实测（严格模式）：生成 2 个均为 `@101792.xyz`；GPT 批次 count=3 用 `101792.xyz` 3/3 成功（此前多域名测试：2607004/2607006/101792 也 3/3 成功，说明这些域名本身可用，但按用户要求只填 101792.xyz）。另注：新建地址接口对 Python 默认 UA 会 403（Cloudflare WAF），我们客户端带 Chrome UA 正常。
+
+**Muse 为什么注册不了（2026-12-18 排查）**：现象——Muse 用临时邮箱的 4 次尝试（#89/#90/#91 用 101792.xyz、#92 用 745862.lat）全部在 `register-completion` 被 Meta 拒（日志 "registrationBlocked"）；而 send-otp 201、验证码正常收到并读出、confirm-otp 200 都通过，代理出口是日本未使用过的新 IP。对照（`temp_mail_auto=0`，Outlook 邮箱）：#93 失败（同样 registrationBlocked）、#94 **成功**（12:48:17 register-completion 200 → OIDC bootstrap → 接受条款 → 邀请兑换 → registered 12:49:06）。结论：不是流程/验证码/代理问题，而是 **Meta 对一次性/临时邮箱域名（以及 tmp 前缀+随机乱码本地部分）的风控**；Outlook 仍能出号（约 50% 成功率，与之前一致）。修复：`museproducer.claimTargets` 不再自动用临时邮箱（自动模式改为 `muse_temp_mail=1` 才开，默认关），并在选号时排除 `provider='temp-mail'` 的邮箱（ChatGPT 账号来源和邮箱池来源都排除）；Muse 仍从 Outlook 邮箱池取号。其它渠道（GPT/Devin 实测成功）不受影响。
+
+**其它渠道实测**：Devin（count=1）**成功**：自动建临时地址 #288 → 验证码送达并被读取（12:27:35）→ 建号成功 `#123 tmpoaflbv3okj2@101792.xyz`（12:27:43，自检会话有效）。Muse（proto，count=1）跑通全链路：自动建临时地址 #286/#287 → Meta 验证码正常送达临时邮箱并被读取（12:26:53）→ confirm-otp 200 → register-completion 被 `registrationBlocked` 风控拒（两个地址都被拒；Muse 当时整体 45 成/43 败，无法区分是一次性域名还是环境风控；Muse 用临时域名需再观察）。Grok/Adobe/Leonardo/Lovart 未实测（近期无数据），共用同一套 mailfetch 取码 + claimTargets 自动建号逻辑。切换 Worker 只要改 `temp_mail_api`/`temp_mail_domain`（如 `https://temp-email-api.745862.lat` + `745862.lat`）。
+**影响范围**：`internal/tempmail/*`（新增）、`internal/mailfetch/{temp.go 新增,outlook.go}`、`internal/handlers/mailbox.go`、`internal/producer/producer.go`、各 producer Account 构造、`main.go`、`static/{settings.html,mailboxes.html,mailboxes.js}`、README/DESIGN。

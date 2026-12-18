@@ -9,6 +9,7 @@ import (
 	"chatgpt-register/internal/emailalias"
 	"chatgpt-register/internal/mailfetch"
 	"chatgpt-register/internal/models"
+	"chatgpt-register/internal/tempmail"
 
 	"github.com/gin-gonic/gin"
 )
@@ -76,6 +77,65 @@ func (h *Handler) fissionCount() int {
 		return 5
 	}
 	return n
+}
+
+// MailboxCreateTemp 用临时邮箱 API（Cloudflare cloudflare_temp_email）批量生成随机地址并入库。
+// 设置项：temp_mail_api（API 基址，必填，可多个 Worker 逗号分隔）、temp_mail_domain（域名，可多个逗号分隔；
+// 留空 = 用各 Worker 的全部默认域名）。多个 API/域名时随机轮换。
+// 生成的邮箱 Provider=temp-mail、ClientID=实际 API 基址、RefreshToken=地址 JWT，可直接被各渠道取码。
+func (h *Handler) MailboxCreateTemp(c *gin.Context) {
+	var in struct {
+		Count  int    `json:"count"`
+		Domain string `json:"domain"`
+		Note   string `json:"note"`
+	}
+	if err := c.ShouldBindJSON(&in); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if in.Count < 1 {
+		in.Count = 1
+	}
+	if in.Count > 50 {
+		in.Count = 50
+	}
+	apis := tempmail.ParseList(h.settingValue("temp_mail_api"))
+	if len(apis) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "请先在系统设置里填写「临时邮箱 API 地址」（temp_mail_api）"})
+		return
+	}
+	domains := tempmail.ParseList(in.Domain)
+	if len(domains) == 0 {
+		domains = tempmail.ParseList(h.settingValue("temp_mail_domain"))
+	}
+	ctx := c.Request.Context()
+	note := strings.TrimSpace(in.Note)
+	if note == "" {
+		note = "临时邮箱"
+	}
+	created := make([]models.Mailbox, 0, in.Count)
+	failed := make([]string, 0)
+	for i := 0; i < in.Count; i++ {
+		addr, err := tempmail.NewAddressAny(ctx, apis, domains)
+		if err != nil {
+			failed = append(failed, err.Error())
+			break // 服务异常时不再硬刷
+		}
+		m := models.Mailbox{
+			Email: addr.Email, Provider: "temp-mail", ClientID: addr.API, RefreshToken: addr.JWT,
+			Status: "verified", Note: note,
+		}
+		if err := h.DB.Create(&m).Error; err != nil {
+			failed = append(failed, err.Error())
+			continue
+		}
+		created = append(created, m)
+	}
+	status := http.StatusOK
+	if len(created) == 0 && len(failed) > 0 {
+		status = http.StatusBadGateway
+	}
+	c.JSON(status, gin.H{"created": len(created), "data": created, "failed": failed})
 }
 
 func (h *Handler) mailboxRegisterCount(m models.Mailbox) int {
@@ -281,6 +341,8 @@ func (h *Handler) MailboxMessages(c *gin.Context) {
 		Email:        m.Email,
 		ClientID:     m.ClientID,
 		RefreshToken: m.RefreshToken,
+		Password:     m.Password,
+		Provider:     m.Provider,
 	}, limit)
 	if err != nil {
 		status := http.StatusInternalServerError
@@ -304,6 +366,8 @@ func (h *Handler) MailboxMessage(c *gin.Context) {
 		Email:        m.Email,
 		ClientID:     m.ClientID,
 		RefreshToken: m.RefreshToken,
+		Password:     m.Password,
+		Provider:     m.Provider,
 	}, c.Query("mid"))
 	if err != nil {
 		status := http.StatusInternalServerError

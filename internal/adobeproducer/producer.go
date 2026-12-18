@@ -170,6 +170,24 @@ func (p *Producer) claimTargets(count int) ([]models.AdobeRegistration, bool, er
 		Where("status <> ? OR updated_at > ?", "register_failed", cutoff)
 
 	started := make([]models.AdobeRegistration, 0, count)
+	// 临时邮箱自动模式（temp_mail_auto=1）：本批任务全部用全新一次性临时地址（一个地址一个号），
+	// 不再从账号/邮箱池挑号；创建失败则回退普通邮箱池。
+	if p.SettingOn("temp_mail_auto") {
+		for i := 0; i < count; i++ {
+			mb, terr := p.NewTempMailbox("临时邮箱（自动）")
+			if terr != nil {
+				break
+			}
+			reg, cerr := p.claimOne(mb.Email, mb.ID, fmt.Sprintf("临时邮箱 #%d，自动读取验证码", mb.ID))
+			if cerr != nil {
+				return started, false, cerr
+			}
+			started = append(started, *reg)
+		}
+		if len(started) > 0 {
+			return started, false, nil
+		}
+	}
 	// 优先用已注册 ChatGPT 账号（其邮箱已在邮箱池且可读验证码）。
 	// 只取母号：裂变号是 +别名 邮箱，Adobe 视作同一邮箱，不能用来注册。
 	var accounts []models.Registration
@@ -868,7 +886,7 @@ func (p *Producer) fetchCode(ctx context.Context, id, mailboxID uint, since time
 	if err := p.db.First(&mb, mailboxID).Error; err != nil {
 		return "", fmt.Errorf("读取邮箱凭据失败: %w", err)
 	}
-	acc := mailfetch.Account{Email: mb.Email, ClientID: mb.ClientID, RefreshToken: mb.RefreshToken}
+	acc := mailfetch.Account{Email: mb.Email, ClientID: mb.ClientID, RefreshToken: mb.RefreshToken, Password: mb.Password, Provider: mb.Provider}
 	deadline := time.Now().Add(codePollTimeout)
 	p.appendLog(id, "开始自动读取 Adobe 邮件验证码")
 	for time.Now().Before(deadline) {

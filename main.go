@@ -87,6 +87,7 @@ func main() {
 		api.DELETE("/mailboxes", h.MailboxDeleteAll)
 		api.POST("/mailboxes", h.MailboxCreate)
 		api.POST("/mailboxes/import", h.MailboxImport)
+		api.POST("/mailboxes/temp-mail", h.MailboxCreateTemp)
 		api.POST("/mailboxes/reauthenticate", h.MailboxReauthenticate)
 		api.POST("/mailboxes/:id/verify", h.MailboxVerify)
 		api.PUT("/mailboxes/:id", h.MailboxUpdate)

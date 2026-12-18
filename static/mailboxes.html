@@ -20,6 +20,7 @@
         <option value="verified">已验证</option>
       </select>
       <button class="px-btn primary" onclick="openImportModal()">批量导入邮箱</button>
+      <button class="px-btn" onclick="genTempMailboxes()" title="用 Cloudflare 临时邮箱 API 批量生成随机地址（需先在系统设置里填好临时邮箱 API 地址/域名）">生成临时邮箱</button>
       <div class="px-select reauth-actions" id="reauth-actions">
         <button type="button" class="px-select-btn" onclick="toggleReauthActions(event)">
           <span class="px-select-label">重新认证</span>

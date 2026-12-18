@@ -13,6 +13,25 @@ const MB_STATUS = {
 let mbLoading = false;
 const mbSelected = new Set();
 
+/* ===== 临时邮箱（Cloudflare cloudflare_temp_email）===== */
+async function genTempMailboxes() {
+  const raw = prompt('生成多少个临时邮箱？（1~50）', '5');
+  if (raw === null) return;
+  const count = Math.max(1, Math.min(50, parseInt(raw, 10) || 5));
+  toast('正在生成临时邮箱…');
+  const r = await api('/api/mailboxes/temp-mail', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ count }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) return toast(d.error || '生成临时邮箱失败', true);
+  const failNote = d.failed && d.failed.length ? `，失败 ${d.failed.length} 个：${d.failed[0]}` : '';
+  toast(`已生成 ${d.created || 0} 个临时邮箱${failNote}`);
+  mbPage = 1;
+  loadMailboxes();
+}
+
 async function loadMailboxes() {
   if (mbLoading) return; // 避免请求重叠
   mbLoading = true;

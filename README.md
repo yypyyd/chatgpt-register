@@ -217,6 +217,7 @@ Grok 跟随官网的 JSON 注册流程，通过 Node.js 执行官网 Castle SDK�
 - 邮箱管理、GPT 注册和仪表盘列表均提供带二次确认的“全部删除”操作
 - 「取件」弹窗：3 秒轮询实时收件，sandbox iframe 隔离展示邮件内容
 - 支持 Outlook（需填 `client_id` + `refresh_token`）：自动识别 OAuth 权限并选择 Microsoft Graph 或 Outlook IMAP XOAUTH2，兼容两类刷新令牌
+- **临时邮箱（Cloudflare cloudflare_temp_email）**：在「系统设置 → 临时邮箱」填 `temp_mail_api`（Worker 自定义域名，可填多个逗号分隔随机轮换；**填了哪些就只用哪些**，如只填 `https://temp-email-api.101792.xyz` 就只走这个 Worker）、`temp_mail_domain`（收件域名，可填多个逗号分隔随机轮换；**只使用填写的域名，不会自动加上 Worker 的默认域名**；留空 = 不指定域名、由 Worker 按自己的默认域名分配）并打开「所有渠道生产自动使用临时邮箱」。开启后**所有用邮箱池的渠道（GPT / Grok / Adobe / Leonardo / Lovart / Devin / Muse）**每开一个任务就自动新建一个一次性地址（`Provider=temp-mail`、`ClientID`=API 基址、`RefreshToken`=地址 JWT）当母号用，验证码从临时邮箱 API 读取，不再从邮箱池挑号；GPT 的 `+别名` 裂变对临时邮箱不适用（一个地址出一个号）。也可在「邮箱管理」点「生成临时邮箱」批量生成 1~50 个当普通邮箱用（「取件」弹窗同样能看临时邮箱邮件）。**Muse 例外**：Meta 对一次性邮箱域名风控很严（2026-12-18 实测临时邮箱 4/4 被 `registrationBlocked`，同时段 Outlook 对照 2 次 1 次成功），Muse 生产默认不走临时邮箱（也不从池里挑临时邮箱，仍用 Outlook 邮箱池），除非单独设 `muse_temp_mail=1` 才允许自动建临时地址
 
 ### Adobe 注册（Firefly 免费生图/生视频，独立模块）
 

@@ -67,6 +67,9 @@ func (c *Client) Verify(ctx context.Context, acc Account) error {
 	if err := validateAccount(acc); err != nil {
 		return err
 	}
+	if IsTempMail(acc) {
+		return c.verifyTempMail(ctx, acc)
+	}
 	c.invalidate(acc.RefreshToken)
 	var err error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -109,6 +112,9 @@ func (c *Client) ListMessages(ctx context.Context, acc Account, limit int) ([]Me
 	if limit < 1 {
 		limit = 20
 	}
+	if IsTempMail(acc) {
+		return c.listTempMessages(ctx, acc, limit)
+	}
 	if !hasOAuth(acc) {
 		return c.listPasswordIMAP(ctx, acc, limit)
 	}
@@ -136,6 +142,9 @@ func (c *Client) ListMessages(ctx context.Context, acc Account, limit int) ([]Me
 func (c *Client) GetMessage(ctx context.Context, acc Account, msgID string) (Message, error) {
 	if err := validateAccount(acc); err != nil {
 		return Message{}, err
+	}
+	if IsTempMail(acc) {
+		return c.getTempMessage(ctx, acc, msgID)
 	}
 	if !hasOAuth(acc) {
 		return c.getPasswordIMAP(ctx, acc, msgID)

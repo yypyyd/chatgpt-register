@@ -134,6 +134,39 @@
 
       <div class="px-panel settings-card">
         <div class="settings-head">
+          <span class="settings-icon blue">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16v16H4z"/><path d="m4 6 8 6 8-6"/></svg>
+          </span>
+          <div>
+            <h2>临时邮箱</h2>
+            <p>Cloudflare 临时邮箱（cloudflare_temp_email）：自动生成随机地址并读验证码</p>
+          </div>
+        </div>
+        <div class="field">
+          <label>临时邮箱 API 地址</label>
+          <span class="field-hint">填了哪些 Worker 就只用哪些（逗号分隔多个、随机轮换）；只填一个就只用那个。如 https://temp-email-api.101792.xyz</span>
+          <input id="set-temp-mail-api" class="px-input" type="text" spellcheck="false" autocomplete="off" placeholder="https://temp-email-api.101792.xyz">
+        </div>
+        <div class="field">
+          <label>临时邮箱域名</label>
+          <span class="field-hint">填了哪些域名就只用哪些（逗号分隔多个、随机轮换），不会自动用没填的域名。如 101792.xyz；留空 = 不指定域名，由 Worker 按它自己的默认域名随机分配</span>
+          <input id="set-temp-mail-domain" class="px-input" type="text" spellcheck="false" autocomplete="off" placeholder="如 101792.xyz（多个用逗号分隔；留空 = 由 Worker 默认分配）">
+        </div>
+        <label class="switch-row">
+          <input id="set-temp-mail-auto" type="checkbox">
+          <span class="switch-ui"></span>
+          <span class="switch-label">所有渠道生产自动使用临时邮箱（GPT / Grok / Adobe / Leonardo / Lovart / Devin / Muse：每开一个任务就新建一个一次性地址，不再从邮箱池挑号）</span>
+        </label>
+        <div class="field">
+          <span class="field-hint">临时邮箱地址不会做 +别名裂变（每个地址只有自己的收件 JWT），一个地址出一个号；所有用邮箱池的渠道都支持取临时邮箱的验证码。不开启自动模式时，也可以在邮箱管理页点「生成临时邮箱」批量生成后当普通邮箱用。</span>
+        </div>
+        <div class="settings-foot">
+          <button class="px-btn primary" onclick="saveSettings()">保存设置</button>
+        </div>
+      </div>
+
+      <div class="px-panel settings-card">
+        <div class="settings-head">
           <span class="settings-icon violet">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="7" width="20" height="10" rx="2"/><path d="M6 12h.01M10 12h.01M14 12h4"/></svg>
           </span>
@@ -337,6 +370,9 @@ async function loadSettings() {
   document.getElementById('set-muse-headless').checked = d.muse_headless === '1';
   document.getElementById('set-muse-direct').checked = d.muse_direct === '1';
   document.getElementById('set-muse-proto').checked = d.muse_proto === '1';
+  document.getElementById('set-temp-mail-api').value = d.temp_mail_api || '';
+  document.getElementById('set-temp-mail-domain').value = d.temp_mail_domain || '';
+  document.getElementById('set-temp-mail-auto').checked = d.temp_mail_auto === '1';
 }
 
 async function saveCaptcha() {
@@ -376,6 +412,9 @@ async function saveSettings() {
     muse_headless: document.getElementById('set-muse-headless').checked ? '1' : '0',
   muse_direct: document.getElementById('set-muse-direct').checked ? '1' : '0',
   muse_proto: document.getElementById('set-muse-proto').checked ? '1' : '0',
+  temp_mail_api: document.getElementById('set-temp-mail-api').value.trim(),
+  temp_mail_domain: document.getElementById('set-temp-mail-domain').value.trim(),
+  temp_mail_auto: document.getElementById('set-temp-mail-auto').checked ? '1' : '0',
   };
   const r = await api('/api/settings', {
     method: 'PUT',

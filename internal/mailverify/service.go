@@ -131,7 +131,7 @@ func (s *Service) worker() {
 
 		status := "verified"
 		if err := s.verifier.Verify(s.ctx, mailfetch.Account{
-			Email: mailbox.Email, ClientID: mailbox.ClientID, RefreshToken: mailbox.RefreshToken,
+			Email: mailbox.Email, ClientID: mailbox.ClientID, RefreshToken: mailbox.RefreshToken, Password: mailbox.Password, Provider: mailbox.Provider,
 		}); err != nil {
 			status = "verify_failed"
 		}

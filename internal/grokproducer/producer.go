@@ -151,6 +151,24 @@ func (p *Producer) claimTargets(count int) ([]models.GrokRegistration, bool, err
 		Where("status IN ? OR updated_at > ?", []string{"registering", "waiting_code"}, busyCutoff)
 
 	started := make([]models.GrokRegistration, 0, count)
+	// 临时邮箱自动模式（temp_mail_auto=1）：本批任务全部用全新一次性临时地址（一个地址一个号），
+	// 不再从账号/邮箱池挑号；创建失败则回退普通邮箱池。
+	if p.SettingOn("temp_mail_auto") {
+		for i := 0; i < count; i++ {
+			mb, terr := p.NewTempMailbox("临时邮箱（自动）")
+			if terr != nil {
+				break
+			}
+			reg, cerr := p.claimOne(mb.Email, mb.ID, fmt.Sprintf("临时邮箱 #%d，自动读取验证码", mb.ID))
+			if cerr != nil {
+				return started, false, cerr
+			}
+			started = append(started, *reg)
+		}
+		if len(started) > 0 {
+			return started, false, nil
+		}
+	}
 	// 同一批里也要按母邮箱去重：+001/+002 属于同一个邮箱，一起开会撞验证码。
 	claimed := map[uint]bool{}
 	var accounts []models.Registration
